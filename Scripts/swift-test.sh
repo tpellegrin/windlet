@@ -11,4 +11,6 @@ plugins="$(xcode-select -p)/usr/lib/swift/host/plugins/testing"
 if [ -e "$plugins/libTestingMacros.dylib" ]; then
     flags=(-Xswiftc -plugin-path -Xswiftc "$plugins")
 fi
-exec swift test ${flags[@]+"${flags[@]}"} "$@"
+# One test at a time. Swift 6.3 runs all tests in one process, where the long simulations would keep
+# the XPC tests waiting until they time out.
+exec swift test --no-parallel ${flags[@]+"${flags[@]}"} "$@"
