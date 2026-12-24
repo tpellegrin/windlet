@@ -184,7 +184,7 @@ private struct OptionsMenu: View {
         Menu {
             Toggle("Show Temperature in Menu Bar", isOn: Binding(
                 get: { model.settings.showsTemperatureInMenuBar },
-                set: model.setShowsTemperatureInMenuBar
+                set: { model.setShowsTemperatureInMenuBar($0) }
             ))
             if shell.loginItem.isEnabled != nil {
                 Toggle("Open at Login", isOn: Binding(

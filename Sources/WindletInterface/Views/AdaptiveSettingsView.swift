@@ -16,7 +16,7 @@ struct AdaptiveSettingsView: View {
             }
             .accessibilityHidden(true)
             Slider(
-                value: Binding(get: { model.policy.targetCelsius }, set: model.setTarget),
+                value: Binding(get: { model.policy.targetCelsius }, set: { model.setTarget($0) }),
                 in: AdaptivePolicy.targetRange
             )
             .accessibilityLabel("Target temperature")
@@ -36,15 +36,15 @@ struct AdaptiveSettingsView: View {
 
     private var options: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: Binding(get: { model.policy.style == .quiet }, set: model.setQuiet)) {
+            Toggle(isOn: Binding(get: { model.policy.style == .quiet }, set: { model.setQuiet($0) })) {
                 Text("Quiet")
                 Text("Slower changes and at most 60 % speed, except for maximum cooling").foregroundStyle(.secondary)
             }
             Toggle("Also on battery power", isOn: Binding(
                 get: { model.policy.runsOnBattery },
-                set: model.setRunsOnBattery
+                set: { model.setRunsOnBattery($0) }
             ))
-            Picker("Stop after", selection: Binding(get: { model.settings.timeLimit }, set: model.setTimeLimit)) {
+            Picker("Stop after", selection: Binding(get: { model.settings.timeLimit }, set: { model.setTimeLimit($0) })) {
                 Text("I stop it").tag(Double?.none)
                 ForEach(Settings.timeLimits, id: \.self) { limit in
                     Text(Duration.seconds(limit).shortText).tag(Double?.some(limit))
