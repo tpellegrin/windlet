@@ -1,0 +1,121 @@
+import Foundation
+import Testing
+@testable import WindletCore
+@testable import WindletPrivileged
+@testable import WindletService
+
+/// Uses a temporary directory and the current user in place of /var/db and root.
+@Suite final class FileOwnershipRecordsTests {
+    private let base: String
+    private let directory: String
+    private let records: FileOwnershipRecords
+    private let record = OwnershipRecord(bootSession: "boot", fans: [FanID(0), FanID(1)])
+
+    init() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("windlet-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        base = url.path
+        directory = base + "/service"
+        records = FileOwnershipRecords(directory: directory, owner: geteuid())
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(atPath: base)
+    }
+
+    private var file: String { directory + "/ownership.json" }
+
+    private func permissions(_ path: String) throws -> Int {
+        try #require(FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int)
+    }
+
+    @Test func remembersReplacesAndForgets() throws {
+        #expect(records.load() == .none)
+        try records.save(record)
+        #expect(records.load() == .record(record))
+        let newer = OwnershipRecord(bootSession: "later", fans: [FanID(1)])
+        try records.save(newer)
+        #expect(records.load() == .record(newer))
+        try records.clear()
+        #expect(records.load() == .none)
+        #expect(!FileManager.default.fileExists(atPath: directory), "nothing is left behind")
+        try records.clear()
+    }
+
+    @Test func onlyTheOwnerCanReadIt() throws {
+        try records.save(record)
+        #expect(try permissions(directory) == 0o700)
+        #expect(try permissions(file) == 0o600)
+    }
+
+    @Test(arguments: [
+        "", "{", "null", "{\"version\":2,\"bootSession\":\"boot\",\"fans\":[{\"index\":0}]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":12}]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":-1}]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":0},{\"index\":0}]}",
+    ])
+    func damagedRecordsAreNeitherTrustedNorIgnored(content: String) throws {
+        try records.save(record)
+        try Data(content.utf8).write(to: URL(fileURLWithPath: file))
+        #expect(records.load() == .unreadable)
+    }
+
+    @Test func oversizedRecordsAreRefused() throws {
+        try records.save(record)
+        let padding = String(repeating: " ", count: 5000)
+        try Data((#"{"version":1,"bootSession":"boot","fans":[{"index":0}]}"# + padding).utf8)
+            .write(to: URL(fileURLWithPath: file))
+        #expect(records.load() == .unreadable)
+    }
+
+    @Test func aLinkInPlaceOfTheFileIsNotFollowed() throws {
+        let victim = base + "/victim"
+        try Data("precious".utf8).write(to: URL(fileURLWithPath: victim))
+        try records.save(record)
+        try FileManager.default.removeItem(atPath: file)
+        try FileManager.default.createSymbolicLink(atPath: file, withDestinationPath: victim)
+        #expect(records.load() == .unreadable)
+        try records.save(record)
+        #expect(try String(contentsOfFile: victim, encoding: .utf8) == "precious")
+        #expect(records.load() == .record(record))
+    }
+
+    @Test func aLinkInPlaceOfTheTemporaryFileIsNotFollowed() throws {
+        let victim = base + "/victim"
+        try Data("precious".utf8).write(to: URL(fileURLWithPath: victim))
+        try records.save(record)
+        try FileManager.default.createSymbolicLink(atPath: file + ".new", withDestinationPath: victim)
+        try records.save(record)
+        #expect(try String(contentsOfFile: victim, encoding: .utf8) == "precious")
+    }
+
+    @Test func aLinkInPlaceOfTheDirectoryIsRefused() throws {
+        let elsewhere = base + "/elsewhere"
+        try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: directory, withDestinationPath: elsewhere)
+        #expect(records.load() == .unreadable)
+        #expect(throws: (any Error).self) { try records.save(record) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: elsewhere).isEmpty)
+    }
+
+    @Test func aDirectoryOthersCouldChangeIsRefused() throws {
+        try records.save(record)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: directory)
+        #expect(records.load() == .unreadable)
+        #expect(throws: (any Error).self) { try records.save(record) }
+    }
+
+    @Test func aDirectoryOfSomeoneElseIsRefused() throws {
+        try records.save(record)
+        let other = FileOwnershipRecords(directory: directory, owner: geteuid() + 1)
+        #expect(other.load() == .unreadable)
+        #expect(throws: (any Error).self) { try other.save(record) }
+    }
+
+    @Test func anImpossibleLocationFailsInsteadOfPretending() {
+        let nowhere = FileOwnershipRecords(directory: base + "/missing/deeper", owner: geteuid())
+        #expect(nowhere.load() == .none)
+        #expect(throws: (any Error).self) { try nowhere.save(record) }
+    }
+}

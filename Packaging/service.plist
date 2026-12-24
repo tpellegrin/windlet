@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>@IDENTIFIER@.service</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/windletd</string>
+	<!-- One name per role. Each listener requires its own code signature. -->
+	<key>MachServices</key>
+	<dict>
+		<key>@IDENTIFIER@.service.app</key>
+		<true/>
+		<key>@IDENTIFIER@.service.cli</key>
+		<true/>
+	</dict>
+	<!-- After a crash, start again and return the fans. After a normal end, wait until needed. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<!-- Time to return the fans when macOS ends the service. The default is not documented. -->
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+	<!-- Without this, macOS throttles the service just when the Mac is busiest. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

@@ -1,0 +1,463 @@
+import Foundation
+import WindletCore
+
+/// Owns the fans, or knows that it does not.
+///
+/// Every hardware write in Windlet happens in this actor. No method suspends, so each call runs to
+/// completion before the next one starts: a command can never observe or interrupt a half-finished
+/// transition. Time passes only between calls, and `tick()` checks everything that time can spoil.
+public actor ControlService {
+    public struct Configuration: Sendable {
+        public var source: StatusReport.Source
+        public var host: HostIdentity
+        /// Identifies this boot in ownership records.
+        public var bootSession: String
+        /// Reasons known in advance why this copy may not control fans here.
+        public var standingBlockers: [ControlBlocker]
+        /// Set by supervised validation builds.
+        public var supervisedLimit: Duration?
+        public var tuning = AdaptiveTuning()
+
+        public var cycle: Duration = .seconds(2)
+        /// Time between two looks when something needs confirming.
+        public var recheck: Duration = .seconds(0.5)
+        /// How long the fans stay with Windlet after the app last proved it is alive.
+        public var lease: Duration = .seconds(10)
+        /// A decision older than this may no longer be carried out.
+        public var maximumDecisionAge: Duration = .seconds(2)
+        /// Waiting time after each failed attempt to return the fans. Its length bounds the attempts.
+        public var handoffRetries: [Duration] = [.seconds(0.5), .seconds(1), .seconds(2), .seconds(4)]
+        /// Once a handoff is reported as unconfirmed, keep trying at this pace, this many times.
+        public var lateRetryInterval: Duration = .seconds(30)
+        public var lateRetryLimit = 10
+        /// A handoff that is neither confirmed nor refused by then is reported as unconfirmed.
+        public var handoffDeadline: Duration = .seconds(15)
+
+        public init(
+            source: StatusReport.Source,
+            host: HostIdentity,
+            bootSession: String,
+            standingBlockers: [ControlBlocker],
+            supervisedLimit: Duration? = nil
+        ) {
+            self.source = source
+            self.host = host
+            self.bootSession = bootSession
+            self.standingBlockers = standingBlockers
+            self.supervisedLimit = supervisedLimit
+        }
+    }
+
+    struct Session {
+        let id: UUID
+        let owner: Peer
+        let startedAt: MonotonicInstant
+        var policy: AdaptivePolicy
+        var endsAt: MonotonicInstant?
+        var leaseEndsAt: MonotonicInstant
+        var lastSequence: UInt64 = 0
+    }
+
+    struct HeldFan {
+        var verifier: FanVerifier
+        var verdict: FanVerdict = .settling
+    }
+
+    enum Control {
+        /// Windlet has no fans and has nothing left to undo.
+        case none
+        case holding([HeldFan])
+        case returning(Handoff)
+        /// Every attempt was used up without proof that macOS has the fans.
+        case unconfirmed(Handoff)
+    }
+
+    struct PendingRequest: Sendable {
+        var request: AdaptiveRequest
+        var user: UInt32
+        var expiresAt: MonotonicInstant
+        var outcome: AdaptiveRequest.Outcome = .waiting
+    }
+
+    let configuration: Configuration
+    let reader: any FanHardwareReading
+    /// Nil in processes that only monitor. Without it nothing in this actor can write.
+    let writer: (any FanHardwareWriting)?
+    let host: any HostMonitoring
+    let records: any OwnershipRecords
+    let clock: any MonotonicClock
+    let log: @Sendable (ServiceEvent) -> Void
+
+    /// Answers status questions without entering the actor.
+    public nonisolated let board: StatusBoard
+    public nonisolated let heartbeat: Heartbeat
+    private nonisolated let executor = DedicatedExecutor(label: "windlet.control")
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+
+    var inventory: HardwareInventory?
+    /// The inventory still describes this Mac as far as anyone knows, but should be read again.
+    var isInventoryStale = false
+    var discoveryFailure: HardwareFailure?
+    var hasLegacyController = false
+    var assessor = TelemetryAssessor()
+    var telemetry = TelemetryAssessment(takenAt: nil)
+    var engine: AdaptiveEngine
+    var conditions: HostConditions
+
+    var session: Session?
+    var control = Control.none
+    var hasVerifiedTakeover = false
+    /// A previous instance left something behind that could not be dealt with yet.
+    var needsRecovery = false
+    var isAsleep = false
+    var isStopping = false
+    var lastDecision: Decision?
+    var lastRelease: (reason: ReleaseReason, isConfirmed: Bool)?
+    var connectedApps: Set<Peer> = []
+    var pendingRequest: PendingRequest?
+
+    public init(
+        configuration: Configuration,
+        reader: any FanHardwareReading,
+        writer: (any FanHardwareWriting)?,
+        host: any HostMonitoring,
+        records: any OwnershipRecords,
+        clock: any MonotonicClock,
+        awakeClock: any MonotonicClock,
+        log: @escaping @Sendable (ServiceEvent) -> Void = { _ in }
+    ) {
+        self.configuration = configuration
+        self.reader = reader
+        self.writer = writer
+        self.host = host
+        self.records = records
+        self.clock = clock
+        self.log = log
+        engine = AdaptiveEngine(tuning: configuration.tuning)
+        conditions = HostConditions(power: .unknown)
+        heartbeat = Heartbeat(clock: awakeClock)
+        board = StatusBoard(
+            initial: StatusReport(
+                source: configuration.source,
+                phase: .unavailable,
+                authority: .unknown,
+                message: StatusReport.Message(code: "starting", text: "Reading the fans and sensors."),
+                host: configuration.host,
+                controlBlockers: configuration.standingBlockers.map(StatusReport.Message.init)
+            ),
+            clock: clock
+        )
+    }
+
+    // MARK: - Lifecycle
+
+    /// Must run once before anything else. Cleans up after a previous instance that did not get to.
+    public func start() {
+        conditions = host.conditions()
+        discoverIfNeeded()
+        recoverPreviousOwnership()
+        // The first client should find readings, not an empty report.
+        readTelemetry()
+        publish()
+    }
+
+    /// One control cycle. Returns how long to wait before the next one.
+    ///
+    /// Extra calls are harmless, so events such as a thermal pressure change simply call it early.
+    @discardableResult
+    public func tick() -> Duration {
+        heartbeat.beat()
+        defer { heartbeat.beat() }
+
+        conditions = host.conditions()
+        endSessionIfDue()
+        readTelemetry()
+        if needsRecovery { recoverPreviousOwnership() }
+        switch control {
+        case .none: considerTakingOver()
+        case .holding(let fans): regulate(fans)
+        case .returning, .unconfirmed: continueHandoff()
+        }
+        expirePendingRequest()
+        publish()
+        return delayUntilNextTick()
+    }
+
+    /// Returns the fans before sleep. The session stays armed and resumes waiting after wake.
+    public func prepareForSleep() {
+        isAsleep = true
+        if case .holding = control { release(.systemSleep) }
+        publish()
+    }
+
+    /// Everything read before sleep is out of date, including which hardware is there.
+    public func didWake() {
+        isAsleep = false
+        // Normally done long before. If the warning never came, do it now.
+        if case .holding = control { release(.systemSleep) }
+        isInventoryStale = true
+        assessor.reset()
+        engine.reset()
+        lastDecision = nil
+        // The app was asleep too. Give it one lease to report back.
+        session?.leaseEndsAt = clock.now() + configuration.lease
+        publish()
+    }
+
+    /// Ends everything before the process exits. Keep calling `tick()` until `isHandedOver`.
+    public func stop() {
+        isStopping = true
+        endSession(.serviceStopping)
+        publish()
+    }
+
+    /// True when Windlet has nothing left to return.
+    public var isHandedOver: Bool {
+        if case .none = control { return true }
+        return false
+    }
+
+    /// True when the process could end now without anyone noticing.
+    public var isIdle: Bool { isHandedOver && session == nil && !needsRecovery }
+
+    // MARK: - Reading
+
+    private func discoverIfNeeded() {
+        guard inventory == nil || isInventoryStale else { return }
+        do {
+            inventory = try reader.discover()
+            discoveryFailure = nil
+        } catch {
+            inventory = nil
+            discoveryFailure = error
+        }
+        isInventoryStale = false
+        hasLegacyController = host.isLegacyControllerRunning()
+    }
+
+    private func readTelemetry() {
+        if isHandedOver { discoverIfNeeded() }
+        guard let inventory else {
+            telemetry = assessor.failure(discoveryFailure ?? .unavailable)
+            return
+        }
+        do {
+            let sample = try reader.sample(inventory)
+            telemetry = assessor.assess(sample, inventory: inventory, now: clock.now())
+        } catch {
+            telemetry = assessor.failure(error)
+        }
+        // A changed or unreadable fan layout is discovered afresh, but never while holding fans.
+        let needsRediscovery = telemetry.problems.contains {
+            switch $0 {
+            case .fanCountChanged, .readFailed: true
+            default: false
+            }
+        }
+        if needsRediscovery, isHandedOver { isInventoryStale = true }
+    }
+
+    // MARK: - Deciding
+
+    private func considerTakingOver() {
+        guard let session, !isAsleep, !isStopping, let profile = inventory?.profile else {
+            lastDecision = nil
+            return
+        }
+        let decidedAt = clock.now()
+        let decision = engine.decide(DecisionInput(
+            now: decidedAt,
+            telemetry: telemetry,
+            ownership: .system,
+            policy: session.policy,
+            pressure: conditions.pressure,
+            power: conditions.power,
+            extremeCelsius: profile.extremeCelsius
+        ))
+        lastDecision = decision
+        if case .takeOver(let targets) = decision.action { takeOver(targets, decidedAt: decidedAt) }
+    }
+
+    private func regulate(_ fans: [HeldFan]) {
+        guard let session, let profile = inventory?.profile else { return release(.controlNotAllowed) }
+        let decidedAt = clock.now()
+        var fans = fans
+        for index in fans.indices {
+            guard let state = telemetry.fans.first(where: { $0.id == fans[index].verifier.fan.id }) else { continue }
+            fans[index].verdict = fans[index].verifier.evaluate(state, now: decidedAt)
+        }
+        control = .holding(fans)
+        if fans.allSatisfy({ $0.verdict == .verified }) { hasVerifiedTakeover = true }
+
+        let wasProtecting = lastDecision?.isProtective ?? false
+        let decision = engine.decide(DecisionInput(
+            now: decidedAt,
+            telemetry: telemetry,
+            ownership: .windlet(fans.map {
+                ControlledFan(
+                    descriptor: $0.verifier.fan,
+                    commandedRPM: $0.verifier.commandedRPM,
+                    verdict: $0.verdict
+                )
+            }),
+            policy: session.policy,
+            pressure: conditions.pressure,
+            power: conditions.power,
+            extremeCelsius: profile.extremeCelsius
+        ))
+        lastDecision = decision
+        if case .maximumCooling(let trigger) = decision.reason, !wasProtecting { log(.protecting(trigger)) }
+
+        switch decision.action {
+        case .release(let reason): release(reason)
+        case .setTargets(let targets): write(targets, decidedAt: decidedAt)
+        case .hold, .takeOver, .leaveWithSystem: break
+        }
+    }
+
+    // MARK: - Writing
+
+    private func takeOver(_ targets: [FanTarget], decidedAt: MonotonicInstant) {
+        hasLegacyController = host.isLegacyControllerRunning()
+        guard writer != nil, blockers().isEmpty else { return endSession(.controlNotAllowed) }
+        // The record comes first. If it cannot be written, a crash could not be cleaned up.
+        do {
+            try records.save(OwnershipRecord(bootSession: configuration.bootSession, fans: targets.map(\.fan.id)))
+        } catch {
+            return endSession(.recordKeepingFailed)
+        }
+
+        // From here on every way out goes through a handoff of all fans, touched or not.
+        control = .holding(targets.map { target in
+            let speed = telemetry.fans.first { $0.id == target.fan.id }?.actualRPM ?? 0
+            return HeldFan(verifier: FanVerifier(fan: target.fan, initialRPM: speed, at: decidedAt))
+        })
+        hasVerifiedTakeover = false
+        lastRelease = nil
+        for target in targets {
+            guard perform(on: target.fan.id, decidedAt: decidedAt, { writer throws(HardwareFailure) in
+                try writer.takeControl(of: target.fan.id)
+            }) else { return }
+        }
+        log(.tookOver(targets))
+        write(targets, decidedAt: decidedAt)
+    }
+
+    /// Writes targets to the fans that have reported forced mode. A target sent earlier than that
+    /// is overwritten by the firmware, so the others get theirs in a later cycle.
+    private func write(_ targets: [FanTarget], decidedAt: MonotonicInstant) {
+        for target in targets {
+            guard (try? reader.mode(of: target.fan.id)) == .forced else { continue }
+            guard perform(on: target.fan.id, decidedAt: decidedAt, { writer throws(HardwareFailure) in
+                try writer.setTarget(target.rpm, of: target.fan)
+            }) else { return }
+            guard case .holding(var fans) = control,
+                  let index = fans.firstIndex(where: { $0.verifier.fan.id == target.fan.id })
+            else { return }
+            fans[index].verifier.didCommand(target.rpm, at: decidedAt)
+            control = .holding(fans)
+        }
+    }
+
+    /// Runs one write if it is still justified at this very moment. On any doubt or failure it
+    /// releases everything and returns false, and the caller must stop.
+    private func perform(
+        on fan: FanID,
+        decidedAt: MonotonicInstant,
+        _ operation: (any FanHardwareWriting) throws(HardwareFailure) -> Void
+    ) -> Bool {
+        guard case .holding = control, let writer else { return false }
+        let now = clock.now()
+        guard let session, now < session.leaseEndsAt else {
+            endSession(.leaseExpired)
+            return false
+        }
+        guard now.since(decidedAt) <= configuration.maximumDecisionAge else {
+            release(.timeGap)
+            return false
+        }
+        do {
+            try operation(writer)
+            heartbeat.beat()
+            return true
+        } catch {
+            release(.fan(fan, .writeFailed(error)))
+            return false
+        }
+    }
+
+    // MARK: - Sessions
+
+    private func endSessionIfDue() {
+        guard let session, !isAsleep else { return }
+        let now = clock.now()
+        if conditions.activeUser != session.owner.user {
+            endSession(.userSwitched)
+        } else if now >= session.leaseEndsAt {
+            endSession(.leaseExpired)
+        } else if let end = session.endsAt, now >= end {
+            endSession(.timeLimit)
+        }
+    }
+
+    /// Ends the session and, if Windlet has the fans, starts returning them immediately.
+    func endSession(_ reason: ReleaseReason) {
+        if case .holding = control { return release(reason) }
+        guard session != nil else { return }
+        session = nil
+        log(.sessionEnded(reason))
+        if isHandedOver { lastRelease = (reason, isConfirmed: true) }
+    }
+
+    func release(_ reason: ReleaseReason) {
+        guard case .holding(let fans) = control else { return }
+        log(.releasing(reason))
+        if !reason.keepsSession { session = nil }
+        lastRelease = (reason, isConfirmed: false)
+        beginHandoff(of: fans.map(\.verifier.fan.id))
+    }
+
+    /// Why Windlet may not control the fans right now, from what is known without reading again.
+    func blockers() -> [ControlBlocker] {
+        if !configuration.standingBlockers.isEmpty { return configuration.standingBlockers }
+        if writer == nil { return [.hardwareUnavailable("no write access")] }
+        guard let inventory else {
+            return [.hardwareUnavailable((discoveryFailure ?? .unavailable).summary)]
+        }
+        guard let profile = inventory.profile else { return [.unsupportedModel(configuration.host.model)] }
+        var blockers: [ControlBlocker] = []
+        if inventory.fans.count != profile.fanCount {
+            blockers.append(.unexpectedFans(expected: profile.fanCount, found: inventory.fans.count))
+        }
+        if !inventory.missingSensors.isEmpty {
+            blockers.append(.incompleteSensorMap(inventory.missingSensors.map(\.key)))
+        }
+        if hasLegacyController { blockers.append(.legacyController) }
+        return blockers
+    }
+
+    private func delayUntilNextTick() -> Duration {
+        let now = clock.now()
+        var delay = configuration.cycle
+        switch control {
+        case .returning(let handoff):
+            delay = handoff.nextStep.since(now)
+        case .holding where !hasVerifiedTakeover || lastDecision?.recheckSoon == true:
+            delay = configuration.recheck
+        default:
+            break
+        }
+        // Wake up exactly when the session is due rather than up to a cycle later.
+        if let session {
+            delay = min(delay, session.leaseEndsAt.since(now), session.endsAt?.since(now) ?? delay)
+        }
+        return max(delay, .milliseconds(50))
+    }
+}
+
+extension Decision {
+    var isProtective: Bool {
+        if case .maximumCooling = reason { return true }
+        return false
+    }
+}

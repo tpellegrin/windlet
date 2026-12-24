@@ -1,0 +1,39 @@
+import Foundation
+import WindletCore
+
+/// A note that Windlet has the fans, written before the first change and removed after the
+/// confirmed return. It is what lets a restarted service clean up after a crash.
+public struct OwnershipRecord: Codable, Hashable, Sendable {
+    public var version = 1
+    /// Records from an earlier boot are ignored: the fans have since been reset.
+    public var bootSession: String
+    public var fans: [FanID]
+
+    public init(bootSession: String, fans: [FanID]) {
+        self.bootSession = bootSession
+        self.fans = fans
+    }
+}
+
+public enum StoredOwnership: Hashable, Sendable {
+    case none
+    case record(OwnershipRecord)
+    /// Something is there but cannot be understood. Treated as "Windlet may have had the fans".
+    case unreadable
+}
+
+public protocol OwnershipRecords: Sendable {
+    func load() -> StoredOwnership
+    func save(_ record: OwnershipRecord) throws
+    func clear() throws
+}
+
+/// For processes without a writer. They cannot take over fans, so they have nothing to record.
+public struct NoOwnershipRecords: OwnershipRecords {
+    struct NotSupported: Error {}
+
+    public init() {}
+    public func load() -> StoredOwnership { .none }
+    public func save(_ record: OwnershipRecord) throws { throw NotSupported() }
+    public func clear() throws {}
+}
