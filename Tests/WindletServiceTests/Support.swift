@@ -25,7 +25,9 @@ extension SimulatedSession {
         try #require(isInControl)
         await session.run(for: .seconds(12))
         try #require(await session.report.authority == .windlet)
-        try #require(await session.report.fans.allSatisfy { $0.check == "verified" })
+        try #require(await session.service.hasVerifiedTakeover)
+        // On the way to a new speed a fan is settling, not verified. Nothing is missing or in doubt.
+        try #require(await session.report.fans.allSatisfy { ["settling", "verified"].contains($0.check) })
         return session
     }
 
@@ -50,6 +52,9 @@ extension SimulatedSession {
         }
     }
 
+    /// When this session began on the clock of the simulated Mac. Its writes and looks use that one.
+    var origin: Duration { mac.elapsed - elapsed }
+
     var releaseReasons: [ReleaseReason] {
         events.compactMap { if case .releasing(let reason) = $0.event { reason } else { nil } }
     }
@@ -65,6 +70,13 @@ extension SimulatedMac {
             guard case .target(let rpm) = write.kind, fan == nil || write.fan == fan else { return nil }
             return rpm
         }
+    }
+
+    /// The last target a fan was sent before `time`, or nil if it has had none since it was taken over.
+    func lastTarget(of fan: Int, at time: Duration) -> Double? {
+        let last = writes.last { $0.fan == fan && $0.at <= time }
+        if case .target(let rpm) = last?.kind { return rpm }
+        return nil
     }
 
     /// Checks that nothing but returning the fans happened after `count` earlier writes.

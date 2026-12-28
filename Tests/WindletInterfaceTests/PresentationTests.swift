@@ -3,6 +3,7 @@ import Testing
 @testable import WindletCore
 @testable import WindletInterface
 @testable import WindletService
+@testable import WindletSimulation
 
 @MainActor
 @Suite struct PresentationTests {
@@ -56,6 +57,41 @@ import Testing
             #expect(NSImage(systemSymbolName: presentation.symbol, accessibilityDescription: nil) != nil)
         }
         #expect(shown.filter { $0.tone == .fault }.map(\.title) == ["Return not confirmed"])
+    }
+
+    /// The title is also what the menu bar shows and what VoiceOver says first. Asking for maximum
+    /// cooling is not the same as having it.
+    @Test func maximumCoolingIsClaimedOnlyOnceTheFansAreThere() async {
+        let rig = Rig(.signed)
+        rig.mac.setTemperatures(cpu: 97, gpu: 60)
+        await rig.start()
+        await rig.model.startAdaptive()
+        var titles: [String] = []
+        await rig.run(for: 40) { model in
+            let title = model.presentation.title
+            if titles.last != title { titles.append(title) }
+            if title == "Maximum cooling" { #expect(rig.mac.speeds[0] > 4800 && rig.mac.speeds[1] > 5100) }
+            return false
+        }
+        #expect(titles == ["Adaptive, waiting", "Maximum cooling requested", "Maximum cooling"])
+        #expect(rig.model.presentation.text.contains("Windlet controls the fans."))
+    }
+
+    @Test(arguments: [0, 1])
+    func aFanWithoutItsSpeedIsNamed(fan: Int) async {
+        let rig = Rig(.signed)
+        rig.mac.setTemperatures(cpu: 97, gpu: 60)
+        rig.mac.configure { $0.looksBeforeTarget[fan] = SimulatedMac.Looks(then: .failure) }
+        await rig.start()
+        await rig.model.startAdaptive()
+        #expect(await rig.run(for: 30) { $0.report.authority == .windlet })
+        let shown = rig.model.presentation
+        #expect(shown.title == "Maximum cooling requested")
+        #expect(shown.text.contains("Windlet is taking over the fans."))
+        #expect(shown.text.contains("Fan \(fan + 1) has not accepted its speed yet."))
+        #expect(await rig.run(for: 5) { $0.report.authority == .macOS })
+        #expect(rig.model.presentation.title == "System")
+        #expect(rig.model.presentation.text.contains("Adaptive ended: Fan \(fan + 1) did not get its first speed"))
     }
 
     @Test func theButtonSaysWhatItDoes() {

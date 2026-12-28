@@ -41,6 +41,10 @@ public final class SimulatedMac: Sendable {
         public var refusesTargetOf: Set<Int> = []
         /// Reports this mode, whatever it really is.
         public var reportedMode: [Int: UInt8] = [:]
+        /// Single looks at a fan that go wrong: the ones right before a target, and the ones that wait
+        /// for its return. The complete reading of a cycle stays as it is.
+        public var looksBeforeTarget: [Int: Looks] = [:]
+        public var looksAtReturn: [Int: Looks] = [:]
 
         public var missingSensors: Set<String> = []
         public var sensorOverrides: [String: Float] = [:]
@@ -83,6 +87,9 @@ public final class SimulatedMac: Sendable {
         var conditions = HostConditions(power: .adapter, pressure: .nominal, activeUser: SimulatedMac.user)
         var isLegacyControllerRunning = false
         var writes: [Write] = []
+        /// The last command each fan got about its mode, and its place among the writes.
+        var modeCommands: [Int: (number: Int, isForced: Bool)] = [:]
+        var falseLooks: [FalseLook] = []
         var readings: [String: Float] = [:]
         var forcedTime: Duration = .zero
         var storedOwnership = StoredOwnership.none
@@ -191,6 +198,8 @@ public final class SimulatedMac: Sendable {
     // MARK: - Observing
 
     public var writes: [Write] { state.withLock { $0.writes } }
+    /// Every look that a fault has falsified, so that a test can tell that its fault did happen.
+    public var falseLooks: [FalseLook] { state.withLock { $0.falseLooks } }
     /// Calls that ran into `blockCalls()`.
     public var blockedCalls: Int { state.withLock { $0.blockedCalls } }
     public var modes: [UInt8] { state.withLock { $0.fans.map(\.mode) } }
@@ -202,6 +211,10 @@ public final class SimulatedMac: Sendable {
     public var forcedTime: Duration { state.withLock { $0.forcedTime } }
     public var elapsed: Duration { state.withLock { $0.clock } }
     public var hottest: Double { state.withLock { Double($0.readings.values.max() ?? 0) } }
+
+    func look(at fan: Int, since earlierWrites: Int) -> Looks.Answer {
+        state.withLock { $0.look(at: fan, since: earlierWrites) }
+    }
 }
 
 // MARK: - The SMC, as seen through its messages
@@ -323,6 +336,11 @@ extension SimulatedMac.State {
     }
 
     private mutating func note(_ kind: SimulatedMac.Write.Kind, of fan: Int) {
+        switch kind {
+        case .takeControl: modeCommands[fan] = (writes.count, isForced: true)
+        case .returnToAutomatic: modeCommands[fan] = (writes.count, isForced: false)
+        case .target: break
+        }
         writes.append(SimulatedMac.Write(startedAt: callStartedAt, at: clock, fan: fan, kind: kind))
     }
 }
@@ -398,7 +416,7 @@ extension SimulatedMac: HostMonitoring, OwnershipRecords {
     ) -> ControlService {
         ControlService(
             configuration: configuration,
-            reader: SMCFanReader(transport: self, model: Self.host.model, clock: clock),
+            reader: SimulatedReader(self),
             writer: canWrite ? SMCFanWriter(transport: self) : nil,
             host: self,
             records: records ?? (canWrite ? self : NoOwnershipRecords()),

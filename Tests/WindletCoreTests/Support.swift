@@ -29,8 +29,13 @@ final class EngineHarness {
     /// What both fans do on their own before Windlet takes over.
     var automaticRPM = 1520.0
     var modes = [FanMode.automatic, .automatic]
-    /// Nil while macOS has the fans.
+    /// What the fans do while Windlet has them. Nil while macOS has them.
     private(set) var commanded: [Double]?
+    /// What each fan has accepted since the takeover, and which of them still wait for a target.
+    private(set) var accepted = [AcceptedTargets(), AcceptedTargets()]
+    private(set) var owed: Set<Int> = []
+    /// Fans whose targets get lost on the way. The engine decides on them all the same.
+    var undelivered: Set<Int> = []
     private(set) var writes = 0
 
     init(target: Double = 70, style: ResponseStyle = .balanced) {
@@ -60,31 +65,46 @@ final class EngineHarness {
             fans: fans,
             problems: problems
         )
-        let ownership: FanOwnership = commanded.map { speeds in
-            .windlet(limits.indices.map {
-                ControlledFan(
-                    descriptor: FanDescriptor(id: FanID($0), limits: limits[$0]),
-                    commandedRPM: speeds[$0],
-                    verdict: verdict
-                )
-            })
-        } ?? .system
+        let ownership: FanOwnership = commanded == nil ? .system : .windlet(limits.indices.map {
+            ControlledFan(
+                descriptor: FanDescriptor(id: FanID($0), limits: limits[$0]),
+                accepted: accepted[$0],
+                isOwedTarget: owed.contains($0),
+                verdict: verdict
+            )
+        })
         let decision = engine.decide(DecisionInput(
             now: now, telemetry: telemetry, ownership: ownership, policy: policy,
             pressure: pressure, power: power, extremeCelsius: 95
         ))
         switch decision.action {
         case .takeOver(let targets):
-            commanded = targets.map(\.rpm)
+            commanded = [automaticRPM, automaticRPM]
+            accepted = [AcceptedTargets(), AcceptedTargets()]
+            owed = [0, 1]
+            deliver(targets)
         case .setTargets(let targets):
             writes += 1
-            for target in targets { commanded?[target.fan.id.index] = target.rpm }
+            deliver(targets)
         case .release:
             commanded = nil
         case .hold, .leaveWithSystem:
             break
         }
         return decision
+    }
+
+    private func deliver(_ targets: [FanTarget]) {
+        for target in targets {
+            let index = target.fan.id.index
+            guard !undelivered.contains(index) else {
+                owed.insert(index)
+                continue
+            }
+            commanded?[index] = target.rpm
+            accepted[index].add(target.rpm, at: now)
+            owed.remove(index)
+        }
     }
 
     /// Repeats until Windlet has the fans. Returns how long that took, or nil if it never happened.

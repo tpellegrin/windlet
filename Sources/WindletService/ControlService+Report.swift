@@ -20,12 +20,13 @@ extension ControlService {
             groups: telemetry.groups,
             coverage: telemetry.coverage,
             fans: telemetry.fans.map { state in
-                let held = heldFans.first { $0.verifier.fan.id == state.id }
+                let held = heldFans.first { $0.fan.id == state.id }
                 return StatusReport.Fan(
-                    state: state, commandedRPM: held?.verifier.commandedRPM, verdict: held?.verdict,
-                    quietCeiling: quietCeiling
+                    state: state, requestedRPM: held?.requestedRPM, commandedRPM: held?.accepted.rpm,
+                    verdict: held?.verdict, quietCeiling: quietCeiling
                 )
             },
+            areSpeedsReached: heldFans.isEmpty ? nil : heldFans.allSatisfy { $0.verdict == .verified },
             thermalPressure: conditions.pressure,
             powerSource: conditions.power,
             session: session.map { session in
@@ -62,7 +63,7 @@ extension ControlService {
         return isHolding ? engine.quietCeiling : configuration.tuning.quietCeiling
     }
 
-    private var heldFans: [HeldFan] {
+    private var heldFans: [FanVerifier] {
         if case .holding(let fans) = control { return fans }
         return []
     }
@@ -106,7 +107,14 @@ extension ControlService {
         case .none, .holding:
             break
         }
-        if let lastDecision { return StatusReport.Message(lastDecision.reason) }
+        if let lastDecision {
+            var message = StatusReport.Message(lastDecision.reason)
+            // The reason says what Windlet wants. If a fan does not have it yet, say that as well.
+            for fan in heldFans where fan.isOwedTarget {
+                message.text += " \(fan.fan.id) has not accepted its speed yet."
+            }
+            return message
+        }
         if isAsleep { return StatusReport.Message(code: "asleep", text: "Paused for sleep.") }
         if session?.isOwnerPresent == false {
             return StatusReport.Message(

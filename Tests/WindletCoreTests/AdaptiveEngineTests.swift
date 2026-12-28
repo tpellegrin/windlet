@@ -315,6 +315,84 @@ import Testing
         #expect(try #require(speeds.last) < 4000)
     }
 
+    // MARK: - Targets that do not arrive
+
+    /// The service ends such a session within seconds. The engine on its own must not depend on that.
+    @Test(arguments: [0, 1], [true, false])
+    func aFanWithoutItsTargetsDoesNotKeepTheOtherOneFast(fan: Int, isFromTheStart: Bool) throws {
+        let mac = EngineHarness()
+        if isFromTheStart { mac.undelivered = [fan] }
+        _ = try #require(mac.secondsUntilTakeover(cpu: 76))
+        mac.undelivered = [fan]
+        for _ in 0..<30 { mac.step(cpu: 80) }
+        let hot = try #require(mac.commanded)[1 - fan]
+        #expect(hot > 5000)
+        for _ in 0..<60 { mac.step(cpu: 45) }
+        #expect(try #require(mac.commanded)[1 - fan] < hot - 1000, "two minutes at 45 °C")
+    }
+
+    /// The fans keep their speed for 20 seconds after the last rise they have really made. Asking for
+    /// the same speed again and again, because one of them did not get it, does not start that anew.
+    @Test(arguments: [0, 1])
+    func aRepeatedTargetIsNotAnotherRise(fan: Int) throws {
+        let mac = EngineHarness()
+        _ = try #require(mac.secondsUntilTakeover(cpu: 76))
+        while try #require(mac.commanded) != [5348, 5776] { mac.step(cpu: 80) }
+        let lastRise = try #require(mac.accepted[1 - fan].raisedAt)
+        #expect(lastRise == mac.now)
+        mac.undelivered = [fan]
+        mac.power = .battery
+        mac.policy = try AdaptivePolicy(targetCelsius: 70, runsOnBattery: true)
+        for seconds in stride(from: 2, through: 40, by: 2) {
+            // Hot again and again, so that the maximum is what every fan should have.
+            let decision = mac.step(cpu: seconds < 14 ? 80 : 45)
+            let demand = try #require(decision.demand)
+            if seconds < 20 {
+                #expect(demand == 1, "\(seconds) s after the rise")
+            } else {
+                #expect(demand < 1, "\(seconds) s after the rise")
+            }
+        }
+        #expect(mac.accepted[1 - fan].raisedAt == lastRise)
+    }
+
+    /// A fan that missed its target gets the one that is right now, and not the one it missed. The other
+    /// fan is left alone unless the change is worth it.
+    @Test(arguments: [0, 1])
+    func aMissedTargetIsReplacedByTheCurrentOne(fan: Int) throws {
+        let mac = EngineHarness()
+        _ = try #require(mac.secondsUntilTakeover(cpu: 76))
+        for _ in 0..<30 { mac.step(cpu: 80) }
+        mac.undelivered = [fan]
+        let limits = [FanLimits.first, .second]
+        var hasLeftTheOtherAlone = false
+        for _ in 0..<40 {
+            let decision = mac.step(cpu: 45)
+            let demand = try #require(decision.demand)
+            guard case .setTargets(let targets) = decision.action else { continue }
+            for target in targets { #expect(target.rpm == limits[target.fan.id.index].rpm(forDemand: demand)) }
+            if mac.owed == [fan], targets.map(\.fan.id.index) == [fan] { hasLeftTheOtherAlone = true }
+        }
+        #expect(hasLeftTheOtherAlone)
+        let missed = try #require(mac.accepted[fan].rpm)
+        mac.undelivered = []
+        let demand = try #require(mac.step(cpu: 45).demand)
+        #expect(mac.accepted[fan].rpm == limits[fan].rpm(forDemand: demand))
+        #expect(try #require(mac.accepted[fan].rpm) < missed - 1000)
+        #expect(mac.owed.isEmpty)
+    }
+
+    /// The control: with both fans in reach, two cold minutes slow them down.
+    @Test func twoColdMinutesSlowTheFansDown() throws {
+        let mac = EngineHarness()
+        _ = try #require(mac.secondsUntilTakeover(cpu: 76))
+        for _ in 0..<30 { mac.step(cpu: 80) }
+        let hot = try #require(mac.commanded)
+        for _ in 0..<60 { mac.step(cpu: 45) }
+        let cold = try #require(mac.commanded)
+        #expect(cold[0] < hot[0] - 1000 && cold[1] < hot[1] - 1000)
+    }
+
     // MARK: - Handing back
 
     /// The minute before the return belongs to a Mac that stays cool.

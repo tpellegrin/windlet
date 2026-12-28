@@ -46,12 +46,14 @@ Every 2 seconds, or every 0.5 seconds while something needs confirming, the serv
 1. ends a session that has run out, and takes the next step of a return that is under way,
 2. reads all required sensors and both fans,
 3. assesses the sample: complete, on time, credible, still moving?
-4. compares each fan it holds with what that fan was told, separately for mode, target and measured speed,
+4. compares each fan it holds with what that fan has accepted, separately for mode, target and measured speed, and lets go if a fan has waited too long for a target,
 5. asks the engine for a decision,
-6. carries it out. Right before every single write it checks once more that the session is still valid and the decision less than 2 seconds old,
+6. carries it out. Right before every single write it checks once more that the session is still valid and the decision less than 2 seconds old, and before a target also that the fan is in forced mode,
 7. publishes a report for the app and the tool: readings, how many of the required sensors gave one, who has the fans, and when and why that last changed.
 
 The order of the checks inside the engine is the safety policy. Lost trust returns the fans. Danger sends them to maximum. Uncertainty keeps them where they are. Only then does the target temperature matter.
+
+A report keeps apart what Windlet has decided and what has come of it. `requestedRPM` is the decision, `commandedRPM` the last target the fan has accepted, `targetRPM` what the fan itself says its target is, and `actualRPM` how fast it turns. `check` sums that up: `pending` until the fan has accepted the target, `settling` until a reading has found it there, then `verified`. The app and the tool say "Maximum cooling" only once both fans are verified at it, and "Maximum cooling requested" until then.
 
 A command, a lost connection or the news of sleep acts at once and does not wait for the next cycle. If something is due sooner because of it, `ServiceLoop` ends its pause early. Nothing else does that, so an idle service keeps its pace however often it is asked. A reading that is under way makes room for a command after the current hardware call, and a return never waits for sensors.
 
@@ -71,7 +73,7 @@ A bounded proportional-integral controller works in *demand* from 0 to 1, which 
 | Quiet | Rises half as fast, up to 60 % of each fan's range, or up to what macOS already used if that was more |
 | Maximum cooling, no ramp | 15 °C above target or 95 °C, whichever is lower, or serious thermal pressure. Quiet does not limit it |
 
-Taking over starts from the cooling macOS already provides, so it never slows a fan down. The integral stops growing while the output is limited. After a pause of more than 10 seconds the fans go back to macOS and the controller starts from scratch.
+Taking over starts from the cooling macOS already provides, so it never slows a fan down. The engine does not remember what it asked for. Every sample tells it which targets each fan has accepted, and only those count: for the smallest change, for the direction and for the 20 seconds after a rise. The integral stops growing while the output is limited. After a pause of more than 10 seconds the fans go back to macOS and the controller starts from scratch.
 
 macfan also tuned its own gain while running. Compared on the same simulated loads, tuning took load changes for oscillation, kept lowering the gain, and let the simulated Mac run hotter than fixed gains did. Windlet therefore uses fixed gains. The comparison is a test, `SelfTuningComparisonTests`.
 

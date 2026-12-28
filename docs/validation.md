@@ -360,7 +360,7 @@ $W system; echo "exit $?"
 | --- | --- | --- |
 | `$W status --json \| grep '"mode"'` | `system` if the fans rest, `automatic` if they turn. Write down which | pending |
 | Target 60 °C. **Start Adaptive…**, tick that you are present, **Start Supervised Session** | "Adaptive, waiting" and "macOS controls the fans." The app says when the session ends. No fan changes | pending |
-| Light work, until the hottest reading has been above 63 °C for 20 seconds without a break | The log says "Took over", with a speed for each fan. Both fans follow within ten seconds | pending |
+| Light work, until the hottest reading has been above 63 °C for 20 seconds without a break | The log says "Took over", and which speed it asks of each fan. Both fans follow within ten seconds | pending |
 | Compare both fans with their targets for five minutes, with `$W status` | Each within 10 % of its target, neither slower than before the takeover | pending |
 | **Return to System** | The log says "macOS has the fans, confirmed by reading both" and how long each step took. The goal is a confirmation within 1 s | pending |
 | `$W system; echo "exit $?"` | "Adaptive is off. macOS controls the fans, confirmed by reading both." and exit 0 | pending |

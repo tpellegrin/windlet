@@ -100,7 +100,8 @@ public enum Adjustment: String, Hashable, Codable, Sendable {
     case rising, falling, steady
 }
 
-/// Why the engine decided what it decided.
+/// Why the engine decided what it decided. While Windlet has the fans, these are intentions. What has
+/// come of them is in `FanVerdict`.
 public enum DecisionReason: Hashable, Sendable {
     // macOS has the fans.
     case belowTarget(startsAt: Double)
@@ -171,11 +172,11 @@ public enum DecisionReason: Hashable, Sendable {
         case .regulating(.steady):
             "Keeping the fan speed as it is."
         case .atMaximum:
-            "The fans are at the most this mode allows. The target is a preference, not a guarantee."
+            "Asking for the most this mode allows. The target is a preference, not a guarantee."
         case .coolingDown(let remaining):
             "Cool again. macOS gets the fans back in \(remaining.shortText)."
         case .maximumCooling(let trigger):
-            "Maximum cooling because \(trigger.summary)."
+            "Maximum cooling was requested because \(trigger.summary)."
         case .recheckingTelemetry(let problem):
             "\(problem.summary) Holding the fans while checking again."
         case .recheckingFan(let id, let fault):

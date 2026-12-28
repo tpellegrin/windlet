@@ -141,7 +141,9 @@ public struct SimulationRecord: Codable, Sendable {
         public var reason: StatusReport.Message
         public var hottest: GroupReading?
         public var fanRPM: [Double]
-        public var commandedRPM: [Double]
+        /// The last target each fan has accepted from Windlet, in the order of `fanRPM`, and nil for one
+        /// that has not accepted any yet. Empty while Windlet does not have the fans.
+        public var commandedRPM: [Double?]
         /// How many of `events` had happened by then.
         public var eventCount: Int
     }
@@ -167,14 +169,15 @@ public struct SimulationRecord: Codable, Sendable {
         summary = scenario.summary
         self.seed = seed
         samples = await session.timeline.map { moment in
-            Sample(
+            let commanded = moment.report.fans.map(\.commandedRPM)
+            return Sample(
                 seconds: moment.at.inSeconds,
                 phase: moment.report.phase,
                 authority: moment.report.authority,
                 reason: moment.report.message,
                 hottest: moment.report.hottest,
                 fanRPM: moment.report.fans.map(\.actualRPM),
-                commandedRPM: moment.report.fans.compactMap(\.commandedRPM),
+                commandedRPM: moment.report.authority == .windlet ? commanded : [],
                 eventCount: moment.eventCount
             )
         }

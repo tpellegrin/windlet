@@ -107,6 +107,30 @@ import Testing
         #expect(!output.text.contains("macOS controls"))
     }
 
+    /// Windlet has asked both fans for the maximum, and only the second one has got it.
+    @Test(arguments: [false, true])
+    func statusKeepsARequestApartFromItsResult(isJSON: Bool) async throws {
+        await session.start()
+        try await session.begin(.standard)
+        session.mac.configure { $0.looksBeforeTarget[0] = SimulatedMac.Looks(then: .failure) }
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        #expect(await session.run(for: .seconds(60)) { $0.authority == .windlet })
+        #expect(await program().run(isJSON ? ["status", "--json"] : ["status"]) == .success)
+        guard isJSON else {
+            #expect(output.text.contains(": Maximum cooling requested\n"))
+            #expect(output.text.contains("Windlet is taking over the fans."))
+            #expect(output.text.contains("Fan 1 has not accepted its speed yet."))
+            return
+        }
+        let object = try #require(JSONSerialization.jsonObject(with: Data(output.text.utf8)) as? [String: Any])
+        let fans = try #require(object["fans"] as? [[String: Any]])
+        #expect(fans.map { $0["requestedRPM"] as? Double } == [5348, 5776])
+        #expect(fans.map { $0["commandedRPM"] as? Double } == [nil, 5776])
+        #expect(fans.map { $0["check"] as? String } == ["pending", "settling"])
+        #expect(object["areSpeedsReached"] as? Bool == false)
+        #expect(object["schemaVersion"] as? Int == 1, "there is more in it, and nothing else has changed")
+    }
+
     @Test func statusReportsAnUnconfirmedReturn() async throws {
         await session.start()
         try await session.begin(.standard)

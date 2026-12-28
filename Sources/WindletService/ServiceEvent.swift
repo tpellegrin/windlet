@@ -3,7 +3,9 @@ import WindletCore
 /// The things worth remembering. Contains no user, path or identifier, so it is safe to log.
 public enum ServiceEvent: Hashable, Sendable {
     case sessionBegan(target: Double)
+    /// Every fan has accepted the change to forced mode. The targets are the ones they get next.
     case tookOver([FanTarget])
+    /// Maximum cooling was decided on. Whether the fans get there is another question.
     case protecting(ProtectiveTrigger)
     /// Windlet had the fans and lets go of them. This also ends the session, except for reasons
     /// that keep it.
@@ -24,9 +26,9 @@ public enum ServiceEvent: Hashable, Sendable {
         case .sessionBegan(let target):
             "Adaptive armed with a target of \(target.degreesText)"
         case .tookOver(let targets):
-            "Took over: " + targets.map { "\($0.fan.id) at \($0.rpm.rpmText)" }.joined(separator: ", ")
+            "Took over, asking for " + targets.map { "\($0.fan.id) at \($0.rpm.rpmText)" }.joined(separator: ", ")
         case .protecting(let trigger):
-            "Maximum cooling because \(trigger.summary)"
+            "Asking for maximum cooling because \(trigger.summary)"
         case .releasing(let reason):
             "Returning the fans to macOS. \(reason.summary)"
         case .handoffConfirmed(let timing, let attempts):

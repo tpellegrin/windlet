@@ -27,11 +27,12 @@ Time from the event until the return is confirmed. The limits are goals that the
 | User switch | 3 s | 1.5 | 1.5 | 2.0 |
 | Battery power, a fan taken by something else | 3 s | 2.0 | 2.0 | 2.5 |
 | A required sensor or a whole group lost, damaged or impossible readings | 4 s | 3.0 | 3.0 | 3.5 |
+| A fan does not get a speed, because its mode cannot be read right before | 3 s | 1.0 | 1.0 | 1.5 |
 | A fan accepts a target but keeps another one | 4 s | 3.0 | 3.0 | 3.5 |
 | The app hangs | 11 s | 10.0 | 10.0 | 10.5 |
 | Readings that stopped changing | 14 s | 12.0 | 12.0 | 12.5 |
 | A fan stops, or does not reach a speed it was asked for | 15 s | 11.0 | 11.0 | 11.5 |
-| Serious thermal pressure or extreme heat, until both targets are at maximum | next decision, 2 s | – | – | 2.0 |
+| Serious thermal pressure or extreme heat, until both fans have accepted the maximum | next decision, 2 s | – | – | 2.0 |
 | A return that does not work, until it is reported as unconfirmed | 15 s | 0.0 | – | 7.6 |
 
 **What these numbers are.** Each one is the slowest of five moments between two control cycles. `Scripts/swift-test.sh --filter DeadlineTests` measures them again. They are the time the software takes, with simulated fans that answer at once. `SchedulingTests` repeats the first row on the loop that the service really runs, and `ReturnTimingTests` does so with real XPC connections and real time.
@@ -39,12 +40,14 @@ Time from the event until the return is confirmed. The limits are goals that the
 **What they are not.** They are no measurements of a real fan. How long real fans take to report automatic mode after a return is not known yet. The [trial](validation.md#6-first-takeover-with-light-work) measures it. They also rest on three assumptions:
 
 - macOS gives the service processor time. It runs as an interactive process, which macOS does not slow down in the background. That is a request and no guarantee.
-- The hardware answers. On the reference Mac one complete reading took 7 ms, and 19 ms in the slowest of 300. A reading that takes longer than a second is cut short and thrown away, and it makes way for a return. A call that never comes back is the case in the next table.
+- The hardware answers. On the reference Mac one complete reading took 7 ms, and 19 ms in the slowest of 300. A reading that takes longer than a second is cut short and thrown away, and it makes way for a return. A single call that hangs holds up everything else until it comes back. One that never comes back is the case in the next table.
 - The Mac is awake. macOS waits up to 30 seconds for the service before it sleeps, and then sleeps anyway.
 
 **Between a crash of the service and its next start** lies a time that Windlet does not control. launchd normally starts it again at once. If the last start was less than 10 seconds ago, it waits until they are over. The second row begins after that.
 
 A single missed or odd sample does not end a session: a problem has to be seen three times over at least a second. During that time the fans keep their speed. A fan gets 10 seconds to reach a new speed, because on the reference Mac a large change took 4 to 5 seconds.
+
+**A speed that cannot be sent.** Windlet looks at a fan right before it sends a speed, and sends nothing if the look fails. From then on the fan is looked at every half second, and as soon as that works it gets the speed that is right at that moment, not the one it missed. After three failed looks over at least a second Windlet returns both fans, and two seconds after the first one in any case. For the first speed this time starts with the takeover. Only a speed that the fan has accepted ends it: no new decision, no pause in decisions, no good reading, no renewal by the app and no success with the other fan. If the service gets to run late, it checks the time before it does anything else.
 
 ## When things fail
 
@@ -59,6 +62,7 @@ A single missed or odd sample does not end a session: a problem has to be seen t
 | The second fan refuses during takeover | Both fans are returned, whether they were touched or not |
 | One fan refuses to go back | The other one is returned. Five attempts, then the fault is shown, then one attempt every 30 s for five minutes |
 | Something else takes a fan right after the return | Windlet's part is done, and it does not write again. It reports another controller, not a confirmed return |
+| The mode of a fan cannot be read right before it should get a speed | Nothing is sent to that fan. The other one gets its speed. If it does not pass within one or two seconds, both go back, the session ends, and the report names the fan |
 | A fan reports a mode Windlet does not know | No takeover and no confirmed return. Windlet names the fan and the mode |
 | The GPU has nothing to do and is switched off | Its sensors then give no temperature, which counts as a lost group: the fans go back to macOS, and the session ends. How often that happens in ordinary use is [still open](validation.md#read-from-hardware) |
 | The Mac goes to sleep | macOS waits while the service returns the fans, for up to 10 s. They stay with macOS until the Mac is fully awake, also while a sleeping Mac works in the background, and also if the service was only started then. After the wake, everything is read afresh, and nothing is taken over until the app has reported back, however hot it is |

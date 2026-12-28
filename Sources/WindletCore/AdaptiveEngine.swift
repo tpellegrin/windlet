@@ -11,13 +11,16 @@ public struct FanTarget: Hashable, Sendable {
 /// One fan under Windlet's control, as the service sees it.
 public struct ControlledFan: Hashable, Sendable {
     public var descriptor: FanDescriptor
-    /// The last target written, or nil if none has been written yet.
-    public var commandedRPM: Double?
+    /// What has really been sent to it. The engine has no other memory of its own decisions.
+    public var accepted: AcceptedTargets
+    /// The last target it should have got did not reach it.
+    public var isOwedTarget: Bool
     public var verdict: FanVerdict
 
-    public init(descriptor: FanDescriptor, commandedRPM: Double?, verdict: FanVerdict) {
+    public init(descriptor: FanDescriptor, accepted: AcceptedTargets, isOwedTarget: Bool, verdict: FanVerdict) {
         self.descriptor = descriptor
-        self.commandedRPM = commandedRPM
+        self.accepted = accepted
+        self.isOwedTarget = isOwedTarget
         self.verdict = verdict
     }
 }
@@ -168,10 +171,6 @@ public struct AdaptiveEngine: Sendable {
     private var backoff = 1.0
     /// How hard macOS was already cooling when Windlet took over. The quiet limit never undercuts it.
     private var demandAtTakeover = 0.0
-    /// The demand behind the last written targets, and which way it had moved.
-    private var writtenDemand = 0.0
-    private var lastAdjustment = Adjustment.steady
-    private var lastRise: MonotonicInstant?
 
     public init(tuning: AdaptiveTuning = AdaptiveTuning()) {
         self.tuning = tuning
@@ -291,13 +290,11 @@ public struct AdaptiveEngine: Sendable {
             .map { $0.limits.demand(forRPM: max($0.actualRPM, $0.targetRPM)) }
             .max() ?? 0
         demandAtTakeover = existing
-        lastAdjustment = .rising
         protection = trigger.map { Protection(trigger: $0) }
         controller.start(
             atDemand: trigger == nil ? existing : 1,
             error: temperature - input.policy.targetCelsius
         )
-        writtenDemand = controller.demand
         let targets = input.telemetry.fans.map { fan in
             FanTarget(
                 fan: FanDescriptor(id: fan.id, limits: fan.limits),
@@ -342,7 +339,7 @@ public struct AdaptiveEngine: Sendable {
                 action: targets.isEmpty ? .hold : .setTargets(targets),
                 reason: .maximumCooling(trigger),
                 demand: 1,
-                recheckSoon: problem != nil || fans.contains(where: \.isSuspect)
+                recheckSoon: problem != nil || fans.contains(where: \.verdict.isSuspect)
             )
         }
 
@@ -375,6 +372,8 @@ public struct AdaptiveEngine: Sendable {
             idleSince = nil
         }
         let previous = controller.demand
+        // Counts from the last rise that has reached a fan.
+        let lastRise = fans.compactMap(\.accepted.raisedAt).max()
         let demand = controller.update(
             error: error,
             elapsed: elapsed,
@@ -398,10 +397,10 @@ public struct AdaptiveEngine: Sendable {
         let reason: DecisionReason
         if demand >= ceiling, error > 0 {
             reason = .atMaximum
-        } else if targets.isEmpty {
+        } else if targets.isEmpty || demand == previous {
             reason = .regulating(.steady)
         } else {
-            reason = .regulating(demand >= previous ? .rising : .falling)
+            reason = .regulating(demand > previous ? .rising : .falling)
         }
         return Decision(
             action: targets.isEmpty ? .hold : .setTargets(targets),
@@ -471,39 +470,35 @@ public struct AdaptiveEngine: Sendable {
         return current.trigger
     }
 
-    private mutating func targets(
+    /// The targets worth sending for this demand, compared with what each fan has really accepted.
+    private func targets(
         for fans: [ControlledFan],
         states: [FanState],
         demand: Double,
         isProtective: Bool = false
     ) -> [FanTarget] {
-        let direction: Adjustment = demand >= writtenDemand ? .rising : .falling
         let isEndOfRange = demand <= 0 || demand >= 1
-        let threshold = isProtective || isEndOfRange
-            ? 1
-            : direction == lastAdjustment ? tuning.deadbandRPM : tuning.reversalDeadbandRPM
-
-        let candidates: [(target: FanTarget, change: Double)] = fans.map { fan in
+        var isWorthWriting = false
+        let candidates = fans.map { fan -> (target: FanTarget, isOwed: Bool, change: Double) in
             let limits = fan.descriptor.limits
-            var rpm = limits.rpm(forDemand: demand)
-            guard let commanded = fan.commandedRPM else {
+            let rpm = limits.rpm(forDemand: demand)
+            guard let accepted = fan.accepted.rpm else {
                 // The first target after taking over never lowers the speed the fan already has.
-                if let state = states.first(where: { $0.id == fan.descriptor.id }) {
-                    rpm = max(rpm, limits.clamp(max(state.actualRPM, state.targetRPM)))
-                }
-                return (FanTarget(fan: fan.descriptor, rpm: rpm), .infinity)
+                let state = states.first { $0.id == fan.descriptor.id }
+                let current = state.map { limits.clamp(max($0.actualRPM, $0.targetRPM)) } ?? rpm
+                return (FanTarget(fan: fan.descriptor, rpm: max(rpm, current)), true, 0)
             }
-            return (FanTarget(fan: fan.descriptor, rpm: rpm), abs(rpm - commanded))
+            let change = abs(rpm - accepted)
+            let direction = rpm < accepted ? Adjustment.falling : .rising
+            let threshold = isProtective || isEndOfRange
+                ? 1
+                : direction == fan.accepted.direction ? tuning.deadbandRPM : tuning.reversalDeadbandRPM
+            isWorthWriting = isWorthWriting || change >= threshold
+            return (FanTarget(fan: fan.descriptor, rpm: rpm), fan.isOwedTarget, change)
         }
-        // The fans move together, so one adjustment is heard once and not once per fan.
-        let isWorthWriting = candidates.contains { $0.change >= threshold }
-        let targets = isWorthWriting ? candidates.filter { $0.change >= 1 }.map(\.target) : []
-        if !targets.isEmpty {
-            writtenDemand = demand
-            lastAdjustment = direction
-            if direction == .rising { lastRise = lastDecision }
-        }
-        return targets
+        // The fans move together, so one adjustment is heard once and not once per fan. A fan that is
+        // still owed a target gets the current one in any case. That alone is no reason to touch the other.
+        return candidates.filter { $0.isOwed || (isWorthWriting && $0.change >= 1) }.map(\.target)
     }
 
     private func hold(_ input: DecisionInput, _ reason: DecisionReason) -> Decision {
@@ -540,12 +535,5 @@ public struct AdaptiveEngine: Sendable {
         idleSince = nil
         protection = nil
         telemetryTrouble.clear()
-    }
-}
-
-extension ControlledFan {
-    var isSuspect: Bool {
-        if case .suspect = verdict { return true }
-        return false
     }
 }

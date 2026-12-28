@@ -39,11 +39,12 @@ import Testing
         Row(event: "Impossible reading", limit: 4) { $0.mac.configure { $0.sensorOverrides = ["Tg0T": 400] } },
         Row(event: "App hangs", limit: 11) { await $0.hangApp() },
         Row(event: "Frozen readings", limit: 14) { $0.mac.configure { $0.isFrozen = true } },
-        // The next decision: one cycle, and the time it takes to read.
-        Row(event: "Maximum cooling, pressure", limit: 2.01, end: { $0.phase == .protecting }) {
+        // The next decision: one cycle, and the time it takes to read. Both fans have accepted the
+        // maximum by then. How long they take to get there is up to them.
+        Row(event: "Maximum cooling, pressure", limit: 2.01, end: { hasAcceptedMaximum($0) }) {
             $0.mac.setConditions { $0.pressure = .serious }
         },
-        Row(event: "Maximum cooling, extreme heat", limit: 2.01, end: { $0.phase == .protecting }) {
+        Row(event: "Maximum cooling, extreme heat", limit: 2.01, end: { hasAcceptedMaximum($0) }) {
             $0.mac.setTemperatures(cpu: 60, gpu: 96)
         },
         Row(event: "A return that does not work, until reported", limit: 15, end: { $0.authority == .unconfirmed }) {
@@ -55,6 +56,10 @@ import Testing
             await $0.send(.release(quitting: false))
         },
     ]
+
+    private static func hasAcceptedMaximum(_ report: StatusReport) -> Bool {
+        report.phase == .protecting && report.fans.allSatisfy { $0.commandedRPM == $0.maximumRPM }
+    }
 
     private static func keys(_ group: SensorGroup) -> Set<String> {
         Set(ModelProfile.macBookPro16M1Max.requiredSensors.filter { $0.group == group }.map(\.key))
@@ -132,6 +137,24 @@ import Testing
             Issue.record("expected the discarded target to be the reason")
             return
         }
+    }
+
+    /// A target that was never sent. The clock starts with the first look that failed.
+    @Test(arguments: offsets, [true, false])
+    func noticesAFanThatDoesNotGetItsTarget(offset: Double, isProtective: Bool) async throws {
+        let session = try await SimulatedSession.inControl(cpu: 74)
+        await session.runToNextCycle()
+        await session.run(for: .seconds(offset))
+        let mac = session.mac
+        mac.configure { $0.looksBeforeTarget[1] = SimulatedMac.Looks(then: .failure) }
+        let before = mac.writes.count
+        mac.setTemperatures(cpu: isProtective ? 97 : 84, gpu: 60)
+        #expect(await session.run(for: .seconds(60)) { $0.authority == .macOS })
+        let missed = try #require(mac.falseLooks.first)
+        let steps = await steps(of: session, since: missed.at, writesBefore: before)
+        #expect(steps.firstAttempt <= 2)
+        #expect(steps.end <= 3)
+        show(steps, "A fan does not get its target\(isProtective ? ", maximum" : ""), \(offset) s after a cycle", limit: 3)
     }
 
     /// The slow case. The fan turns as before, so only the missing change gives it away, and every fan

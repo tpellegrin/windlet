@@ -53,7 +53,11 @@ public struct StatusReport: Codable, Hashable, Sendable {
         public var actualRPM: Double
         /// The target the fan reports.
         public var targetRPM: Double
-        /// The target Windlet last asked for, if it has the fan.
+        /// The target Windlet decided on last, if it has the fan. An intention: it differs from
+        /// `commandedRPM` as long as it has not reached the fan.
+        public var requestedRPM: Double?
+        /// The last target the fan has accepted from Windlet, if Windlet has it. Whether the fan keeps
+        /// it shows in `targetRPM`, and whether it turns accordingly in `actualRPM`.
         public var commandedRPM: Double?
         public var minimumRPM: Double
         public var maximumRPM: Double
@@ -62,15 +66,20 @@ public struct StatusReport: Codable, Hashable, Sendable {
         public var quietLimitRPM: Double?
         /// `automatic` or `system` while macOS has the fan, otherwise `forced` or `unrecognized`.
         public var mode: String
-        /// `settling`, `verified`, `suspect` or `failed` while Windlet has the fan.
+        /// While Windlet has the fan: `pending` until it has accepted the target, `settling` until it
+        /// has been seen there, then `verified`. `suspect` or `failed` if something disagrees.
         public var check: String?
 
         /// - Parameter quietCeiling: the share of the fan's range that Quiet may use right now.
-        public init(state: FanState, commandedRPM: Double?, verdict: FanVerdict?, quietCeiling: Double? = nil) {
+        public init(
+            state: FanState, requestedRPM: Double? = nil, commandedRPM: Double?, verdict: FanVerdict?,
+            quietCeiling: Double? = nil
+        ) {
             index = state.id.index
             name = state.id.description
             actualRPM = state.actualRPM.rounded()
             targetRPM = state.targetRPM.rounded()
+            self.requestedRPM = requestedRPM?.rounded()
             self.commandedRPM = commandedRPM?.rounded()
             minimumRPM = state.limits.minimum.rounded()
             maximumRPM = state.limits.maximum.rounded()
@@ -83,6 +92,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
             }
             check = switch verdict {
             case nil: nil
+            case .pending: "pending"
             case .settling: "settling"
             case .verified: "verified"
             case .suspect: "suspect"
@@ -172,6 +182,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
     /// How many of the required sensors gave a usable reading.
     public var coverage: SensorCoverage?
     public var fans: [Fan]
+    /// Whether the latest reading found every fan at the speed Windlet decided on last. Absent while
+    /// Windlet does not have the fans. A phase says what Windlet wants, and this says whether it is so.
+    public var areSpeedsReached: Bool?
     public var thermalPressure: ThermalPressure
     public var powerSource: PowerSource
     public var session: Session?
@@ -197,6 +210,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         groups: [GroupReading] = [],
         coverage: SensorCoverage? = nil,
         fans: [Fan] = [],
+        areSpeedsReached: Bool? = nil,
         thermalPressure: ThermalPressure = .nominal,
         powerSource: PowerSource = .unknown,
         session: Session? = nil,
@@ -215,6 +229,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.groups = groups
         self.coverage = coverage
         self.fans = fans
+        self.areSpeedsReached = areSpeedsReached
         self.thermalPressure = thermalPressure
         self.powerSource = powerSource
         self.session = session

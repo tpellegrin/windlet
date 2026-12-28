@@ -51,15 +51,10 @@ public actor ControlService {
         }
     }
 
-    struct HeldFan {
-        var verifier: FanVerifier
-        var verdict: FanVerdict = .settling
-    }
-
     enum Control {
         /// Windlet has no fans and has nothing left to undo.
         case none
-        case holding([HeldFan])
+        case holding([FanVerifier])
         case returning(Handoff)
         /// Every attempt was used up without proof that macOS has the fans.
         case unconfirmed(Handoff)
@@ -193,7 +188,9 @@ public actor ControlService {
         endSessionIfDue()
         // The way back comes before everything that might take a while.
         continueHandoff()
+        releaseFansWithoutTarget()
         if hasTimeToRead, readTelemetry(isInterruptible: !isReadingOwed) {
+            releaseFansWithoutTarget()
             switch control {
             case .none: considerTakingOver()
             case .holding(let fans): regulate(fans)
@@ -390,13 +387,16 @@ public actor ControlService {
         )
     }
 
-    private func regulate(_ fans: [HeldFan]) {
+    private func regulate(_ fans: [FanVerifier]) {
         guard let session, let profile = inventory?.profile else { return release(.controlNotAllowed) }
         let decidedAt = clock.now()
         var fans = fans
         for index in fans.indices {
-            guard let state = telemetry.fans.first(where: { $0.id == fans[index].verifier.fan.id }) else { continue }
-            fans[index].verdict = fans[index].verifier.evaluate(state, now: decidedAt)
+            if let state = telemetry.fans.first(where: { $0.id == fans[index].fan.id }) {
+                fans[index].evaluate(state, now: decidedAt)
+            } else {
+                fans[index].didNotRead()
+            }
         }
         control = .holding(fans)
         if fans.allSatisfy({ $0.verdict == .verified }) { hasVerifiedTakeover = true }
@@ -407,9 +407,7 @@ public actor ControlService {
             telemetry: telemetry,
             ownership: .windlet(fans.map {
                 ControlledFan(
-                    descriptor: $0.verifier.fan,
-                    commandedRPM: $0.verifier.commandedRPM,
-                    verdict: $0.verdict
+                    descriptor: $0.fan, accepted: $0.accepted, isOwedTarget: $0.isOwedTarget, verdict: $0.verdict
                 )
             }),
             policy: session.policy,
@@ -445,7 +443,7 @@ public actor ControlService {
         // From here on every way out goes through a handoff of all fans, touched or not.
         control = .holding(targets.map { target in
             let speed = telemetry.fans.first { $0.id == target.fan.id }?.actualRPM ?? 0
-            return HeldFan(verifier: FanVerifier(fan: target.fan, initialRPM: speed, at: decidedAt))
+            return FanVerifier(fan: target.fan, initialRPM: speed, at: decidedAt)
         })
         hasVerifiedTakeover = false
         lastRelease = nil
@@ -460,18 +458,44 @@ public actor ControlService {
     }
 
     /// Writes targets to the fans that have reported forced mode. A target sent earlier than that
-    /// is overwritten by the firmware, so the others get theirs in a later cycle.
+    /// is overwritten by the firmware, so the others get theirs in a later cycle: a fresh one, and
+    /// soon, because a fan in forced mode does not keep waiting for it.
     private func write(_ targets: [FanTarget], decidedAt: MonotonicInstant) {
+        for target in targets { update(target.fan.id) { $0.willCommand(target.rpm) } }
         for target in targets {
-            guard (try? reader.mode(of: target.fan.id)) == .forced else { continue }
-            guard perform(on: target.fan.id, decidedAt: decidedAt, { writer throws(HardwareFailure) in
+            let id = target.fan.id
+            let look = Result { () throws(HardwareFailure) in try reader.mode(of: id) }
+            guard look == .success(.forced) else {
+                let now = clock.now()
+                if let fault = update(id, { $0.didNotCommand(after: look, at: now) }) ?? nil {
+                    return release(.fan(id, fault))
+                }
+                // One fan that cannot be reached must not keep the other from its target.
+                continue
+            }
+            guard perform(on: id, decidedAt: decidedAt, { writer throws(HardwareFailure) in
                 try writer.setTarget(target.rpm, of: target.fan)
             }) else { return }
-            guard case .holding(var fans) = control,
-                  let index = fans.firstIndex(where: { $0.verifier.fan.id == target.fan.id })
-            else { return }
-            fans[index].verifier.didCommand(target.rpm, at: decidedAt)
-            control = .holding(fans)
+            update(id) { $0.didCommand(target.rpm, at: decidedAt) }
+        }
+    }
+
+    /// Changes what is known about one fan, if Windlet still has it.
+    @discardableResult
+    private func update<Result>(_ id: FanID, _ change: (inout FanVerifier) -> Result) -> Result? {
+        guard case .holding(var fans) = control, let index = fans.firstIndex(where: { $0.fan.id == id }) else { return nil }
+        let result = change(&fans[index])
+        control = .holding(fans)
+        return result
+    }
+
+    /// Lets go if a fan has waited too long for a target. Asked in every cycle, before and after the
+    /// reading, because neither a hold nor a slow or missing reading may stretch this.
+    private func releaseFansWithoutTarget() {
+        guard case .holding(let fans) = control else { return }
+        let now = clock.now()
+        for fan in fans {
+            if let fault = fan.overdueTarget(at: now) { return release(.fan(fan.fan.id, fault)) }
         }
     }
 
@@ -536,7 +560,7 @@ public actor ControlService {
         log(.releasing(reason))
         if !reason.keepsSession { session = nil }
         lastRelease = (reason, isConfirmed: false)
-        beginHandoff(of: fans.map(\.verifier.fan.id), since: event)
+        beginHandoff(of: fans.map(\.fan.id), since: event)
     }
 
     func note(_ kind: StatusReport.Transition.Kind, _ reason: StatusReport.Message) {
@@ -621,9 +645,13 @@ public actor ControlService {
             delay = handoff.nextStep.since(now)
         case .unconfirmed(let handoff) where handoff.automaticSince != nil:
             delay = configuration.recheck
-        case .holding where !hasVerifiedTakeover || lastDecision?.recheckSoon == true:
-            delay = configuration.recheck
-        default:
+        case .holding(let fans):
+            if !hasVerifiedTakeover || lastDecision?.recheckSoon == true || fans.contains(where: \.isOwedTarget) {
+                delay = configuration.recheck
+            }
+            // Not at the pace of the rechecks, but when it is due.
+            for deadline in fans.compactMap(\.targetDeadline) { delay = min(delay, deadline.since(now)) }
+        case .none, .unconfirmed:
             break
         }
         // Wake up exactly when the session is due rather than up to a cycle later. While the Mac sleeps no

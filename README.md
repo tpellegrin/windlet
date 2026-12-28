@@ -40,7 +40,7 @@ This runs 15 minutes of simulated inference in an instant, using the same contro
   time   hottest    fan 1      fan 2      in charge  what happens
   0:00                                               > Adaptive armed with a target of 70 °C
   4:30   GPU 71 °C  1,515 RPM  1,648 RPM  macOS      Adaptive starts after sustained heat above 73 °C.
-  5:18                                               > Took over: Fan 1 at 1,631 RPM, Fan 2 at 1,646 RPM
+  5:18                                               > Took over, asking for Fan 1 at 1,631 RPM, Fan 2 at 1,646 RPM
   7:30   GPU 70 °C  2,616 RPM  2,737 RPM  Windlet    Keeping the fan speed as it is.
   16:31  CPU 59 °C  1,499 RPM  1,517 RPM  Windlet    Cool again. macOS gets the fans back in 44 s.
   17:15                                              > Returning the fans to macOS. The Mac cooled down.

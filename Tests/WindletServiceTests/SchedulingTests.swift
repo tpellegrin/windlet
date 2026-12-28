@@ -72,7 +72,7 @@ private final class LoopRig: Sendable {
         guard case .status(let report, _) = try await app.send(.status),
               case .began = try await app.send(.begin(BeginSession(policy: .target(70), epoch: report.epoch)))
         else { throw Rejection.malformed }
-        #expect(await run(for: .seconds(60)) { $0.fans.allSatisfy { $0.check == "verified" } })
+        #expect(await run(for: .seconds(60)) { $0.phase == .active })
         await run(for: .seconds(10))
         #expect(mac.modes == [1, 1])
     }
@@ -196,6 +196,44 @@ private final class ManualTime: Sendable {
         _ = try await rig.app.send(.update(session: session.id, policy: .target(70), timeLimit: .set(60)))
         #expect(await rig.run(for: .seconds(70)) { $0.authority == .macOS })
         #expect((0.5...0.7).contains((rig.mac.elapsed - end).inSeconds), "\((rig.mac.elapsed - end).inSeconds)")
+    }
+
+    /// The loop is back at its ordinary pace when a fan cannot be reached any more. The next looks do
+    /// not wait for that pace, and neither does the return.
+    @Test(arguments: [0, 1])
+    func aMissedTargetSpeedsUpTheLoop(fan: Int) async throws {
+        let rig = await LoopRig()
+        try await rig.takeOver()
+        rig.mac.configure { $0.looksBeforeTarget[fan] = SimulatedMac.Looks(then: .failure) }
+        #expect(await rig.run(for: .seconds(10)) { $0.authority == .macOS })
+        let looks = rig.mac.falseLooks.map(\.at)
+        #expect(looks.count == 3)
+        for (look, planned) in zip(looks, [0, 0.5, 1]) {
+            #expect(abs((look - looks[0]).inSeconds - planned) < 0.05)
+        }
+        let letGo = try #require(rig.mac.writes.first { $0.kind == .returnToAutomatic }).startedAt
+        #expect((letGo - looks[0]).inSeconds <= 1.05)
+        #expect((rig.mac.elapsed - looks[0]).inSeconds <= 1.6)
+    }
+
+    /// A call to the hardware hangs for three seconds while a fan waits for its target. By then the
+    /// wait is over, so nothing is sent any more.
+    @Test func aStuckReadingDoesNotStretchTheWait() async throws {
+        let rig = await LoopRig()
+        try await rig.takeOver()
+        rig.mac.configure { $0.looksBeforeTarget[1] = SimulatedMac.Looks([.failure]) }
+        #expect(await rig.run(for: .seconds(10)) { _ in !rig.mac.falseLooks.isEmpty })
+        let writes = rig.mac.writes.count
+        let calls = rig.mac.blockedCalls
+        let unblock = rig.mac.blockCalls()
+        rig.endPause()
+        while rig.mac.blockedCalls == calls { try await Task.sleep(for: .microseconds(200)) }
+        rig.mac.advance(by: .seconds(3))
+        unblock()
+        await rig.settle()
+        #expect(rig.mac.onlyReturnedFans(after: writes))
+        #expect(rig.mac.macOSHasFans)
+        #expect(await rig.run(for: .seconds(5)) { $0.authority == .macOS })
     }
 
     /// A return that fails is tried again on its own schedule and reported after the last attempt.

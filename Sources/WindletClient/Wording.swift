@@ -2,6 +2,11 @@ import WindletCore
 
 /// The same words in the app and on the command line.
 extension StatusReport {
+    /// Maximum cooling can begin with the takeover. It is one all the same until every fan has a target.
+    private var isTakingOver: Bool {
+        phase == .takingOver || fans.contains { $0.check == "pending" && $0.commandedRPM == nil }
+    }
+
     /// One or two words for the current state.
     public var stateTitle: String {
         switch phase {
@@ -15,7 +20,8 @@ extension StatusReport {
         case .waiting: "Adaptive, waiting"
         case .takingOver: "Adaptive, taking over"
         case .active: "Adaptive"
-        case .protecting: "Maximum cooling"
+        // The phase is what Windlet asked for. Only the fans can say that it is so.
+        case .protecting: areSpeedsReached == true ? "Maximum cooling" : "Maximum cooling requested"
         case .returning: "Returning to System"
         case .unconfirmed: "Return not confirmed"
         }
@@ -33,7 +39,7 @@ extension StatusReport {
     public var authorityText: String {
         switch authority {
         case .macOS: "macOS controls the fans."
-        case .windlet: phase == .takingOver ? "Windlet is taking over the fans." : "Windlet controls the fans."
+        case .windlet: isTakingOver ? "Windlet is taking over the fans." : "Windlet controls the fans."
         case .returning: "The fans are on their way back to macOS."
         case .unconfirmed: "It is not confirmed that macOS has the fans back."
         case .otherController: "Another app controls the fans."
