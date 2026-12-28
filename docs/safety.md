@@ -9,9 +9,9 @@ Everything here was tested against a simulated Mac. **None of it has been confir
 1. macOS has the fans unless a person started a session. No launch, login, update, restart, missing file or damaged file starts one.
 2. When Windlet is unsure, it returns the fans. It never reads missing data as cooling.
 3. Danger comes before comfort. In an emergency, ramps, small-change limits and the quiet setting do not apply.
-4. A return counts as confirmed only after two looks, at least half a second apart, that both found every fan with macOS. A look that fails starts the count again.
+4. A return counts as confirmed only after two looks in a row, at least half a second apart, that both found every fan with macOS. A look that fails or finds anything else starts the count again. Until then Windlet keeps its note that the fans may still be out, also across a restart of the service.
 5. If a return cannot be confirmed, that stays visible, and nothing takes over again on its own. The same goes for a stop that the service did not answer.
-6. Windlet does not compete. If something else changes a fan, Windlet lets go of both.
+6. Windlet does not compete. If something else changes a fan, Windlet lets go of both. It does not write again on its own to a fan that has been seen back after a return.
 7. Returning the fans never depends on settings, sensors, compatibility, time limits or an open session.
 8. A stop is final. Whatever was asked for before it and is still on its way no longer counts.
 9. A session that has run out, for whatever reason, cannot be revived, and starts no further write.
@@ -60,8 +60,9 @@ A single missed or odd sample does not end a session: a problem has to be seen t
 | A start is still on its way when someone chooses System | It no longer counts, and neither does a request from the command line that was waiting for the app |
 | A time limit passes while a write is under way | Every write asks again before it begins, so no further one does. The fans are returned |
 | The second fan refuses during takeover | Both fans are returned, whether they were touched or not |
-| One fan refuses to go back | The other one is returned. Five attempts, then the fault is shown, then one attempt every 30 s for five minutes |
-| Something else takes a fan right after the return | Windlet's part is done, and it does not write again. It reports another controller, not a confirmed return |
+| One fan refuses to go back | The other one is returned. Five attempts, then the fault is shown, then one attempt every 30 s for five minutes. A single look that finds the fan with macOS all the same changes nothing |
+| A fan was back and is forced again before the return is confirmed | [Nobody can say who has it](#what-no-software-can-promise), so Windlet writes to this fan no more and goes on returning the other one. It reports the return as not confirmed, keeps the ownership record, starts nothing and does not end by itself, until two looks in a row find every fan with macOS. Choosing Return to System again is worth one more write, at most ten times. Quitting is not |
+| Something else takes a fan after the confirmed return | Windlet's part is done. It reports another controller and does not write |
 | The mode of a fan cannot be read right before it should get a speed | Nothing is sent to that fan. The other one gets its speed. If it does not pass within one or two seconds, both go back, the session ends, and the report names the fan |
 | A fan reports a mode Windlet does not know | No takeover and no confirmed return. Windlet names the fan and the mode |
 | The GPU has nothing to do and is switched off | Its sensors then give no temperature, which counts as a lost group: the fans go back to macOS, and the session ends. How often that happens in ordinary use is [still open](validation.md#read-from-hardware) |
@@ -71,14 +72,16 @@ A single missed or odd sample does not end a session: a problem has to be seen t
 | macOS stops the service, for example at shutdown or uninstall | It returns the fans first and has 20 s to do so |
 | The service crashes or is killed | The fans keep their last speed until launchd has started it again. The new process finds the ownership record and returns the fans before anyone can connect. The old session is gone |
 | The new process cannot write, or cannot read the fans | It keeps the record, says that the return is not confirmed, refuses new sessions and does not end by itself. It tries again once it has access, and looks for that every 30 s |
+| The service crashes while a return is not confirmed | The record also says which fans have been back. The new process writes to the others and only watches these |
 | The ownership record is damaged, or nobody can say which boot it is from | Windlet assumes that it still has the fans, and all of them if the record cannot be read. Only two known and different boots prove that the Mac was restarted in between |
 | An update replaces the app while the old service still runs | The old service ends within about half a minute, once there is no session and no fan to return. Returning the fans works between different versions |
 | A hardware call never returns | A separate thread notices after 8 s and ends the process. From there as above. Until then the app says that the service does not respond |
-| The ownership record cannot be written | No takeover, because a crash could not be cleaned up |
+| The ownership record cannot be written | No takeover, because a crash could not be cleaned up. If that fails only during a return, the old record stays. After a crash the next process then does not know which fans have been back, and may write to them a few times |
 | The settings file is missing, damaged or from a newer version | Standard settings apply, with macOS in charge. A file from a newer version is never overwritten. Whether Adaptive was on is not in the file at all |
 
 ## What no software can promise
 
+- **Who has a forced fan.** The SMC says that a fan is forced, not by whom. When a fan is back at one look and forced at the next, another app may have taken it, or the first look was wrong and it never left. Two promises then contradict each other: to return the fans whatever happens, and not to compete. Windlet stops writing, says that the return is not confirmed, and leaves the decision to the person at the Mac. A fan that never left keeps its last speed until then. And if another app takes the fans at just that moment, Windlet calls the return unconfirmed for as long as that app keeps them.
 - **A process stuck inside the kernel** may be impossible to end. launchd cannot start a new one until it is gone, and the fans keep their last speed.
 - **If the SMC stops answering,** nobody can change the fans or read what they do.
 - **A crash of the whole Mac or a power loss** ends all software. Windlet assumes that fans start in automatic mode after a restart. This is one of the things to confirm on hardware.
@@ -102,7 +105,7 @@ The service is worth attacking for one reason: it runs as root. It therefore off
 | Damaged or hostile content | Requests are limited to 8 KB and decoded into fixed types. Every value is checked again in the service, including for non-finite numbers |
 | Flooding | At most 16 connections per role and 16 waiting requests per connection. Status is answered without the control loop |
 | Someone replaces the service's program inside the app | The launchd job names the team and identifier the program must have. Older macOS versions may not enforce this, and it has yet to be tried with a signed build |
-| Someone tampers with the ownership record | It is in a folder only root can enter, is opened without following links, and can cause one thing only: that the service returns the fans, or insists on it |
+| Someone tampers with the ownership record | It is in a folder only root can enter, is opened without following links, and can cause no other write than a return of the fans. At worst the service insists on it, or only watches |
 
 **Not defended against:** an administrator or root, a modified macOS, a stolen signing certificate, or another fan tool that writes at the same moment.
 
@@ -117,7 +120,7 @@ Windlet asks for no entitlements, runs with the hardened runtime, opens no netwo
 
 ## Removing Windlet
 
-1. **Fan Service…** > **Remove Fan Service** first returns the fans, waits for the confirmation, and only then unregisters the service. If the return is not confirmed, or the service does not answer, it stays, because it is the only thing that can still fix that.
+1. **Fan Service…** > **Remove Fan Service** first returns the fans, waits for the confirmation, and only then unregisters the service. If the return is not confirmed, or the service does not answer, it stays, because it is the only thing that can still fix that. If another fan tool has the fans, turn that off first.
 2. macOS stops the service and removes its launchd job. The ownership record is deleted with every confirmed return.
 3. The app and its settings folder can then be deleted.
 

@@ -217,21 +217,25 @@ import Testing
         #expect(session.mac.macOSHasFans)
     }
 
-    /// Windlet returned both fans, and then somebody else took them. That is not a confirmed return,
-    /// and not a reason to compete either.
-    @Test func aFanTakenAfterItsReturnIsLeftAlone() async throws {
+    /// The new instance returned both fans, saw them back once, and then somebody else took them. It
+    /// cannot know that. It must not compete, and must not forget the fans either.
+    @Test func aFanTakenBeforeItsReturnIsConfirmedStaysOpen() async throws {
         let session = try await diedInControl()
         await session.restartService()
         #expect(session.mac.macOSHasFans)
         let writes = session.mac.writes.count
         session.mac.takeFansElsewhere(rpm: 3000)
-        await session.run(for: .seconds(60))
+        await session.run(for: .seconds(600))
         #expect(session.mac.writes.count == writes)
-        #expect(session.mac.modes == [1, 1])
-        #expect(await session.report.authority == .otherController)
-        #expect(await session.report.lastRelease?.isConfirmed == false)
-        #expect(await session.report.transitions.last?.kind == .takenByOthers)
-        #expect(session.mac.load() == .none, "Windlet's part is done")
+        #expect(session.mac.fansTakenElsewhere == [0, 1])
+        await expectOpenRecovery(session, "nobody can say whose they are")
+        #expect(await session.report.transitions.last?.kind == .returnFailed)
+
+        // The other app lets go of them.
+        session.mac.fansTakenElsewhere.forEach(session.mac.reclaimFan)
+        #expect(try #require(await session.secondsUntilSystem()) <= 3)
+        #expect(session.mac.load() == .none)
+        #expect(session.mac.writes.count == writes)
     }
 
     @Test func theOldSessionStaysOver() async throws {

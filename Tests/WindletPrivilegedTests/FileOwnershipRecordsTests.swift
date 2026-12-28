@@ -42,6 +42,51 @@ import Testing
         try records.clear()
     }
 
+    @Test func remembersWhichFansCameBack() throws {
+        try records.save(record)
+        let known = OwnershipRecord(bootSession: "boot", fans: record.fans, returned: [FanID(1)])
+        try records.save(known)
+        #expect(records.load() == .record(known))
+    }
+
+    /// Records from before there was anything to say about that. They mean both fans, as they always did.
+    @Test func recordsOfEarlierVersionsStillCount() throws {
+        try records.save(record)
+        let written = try String(contentsOfFile: file, encoding: .utf8)
+        #expect(!written.contains("returned"), "and an earlier version finds what it expects")
+        let earlier = #"{"version":1,"bootSession":"boot","fans":[{"index":0},{"index":1}]}"#
+        try Data(earlier.utf8).write(to: URL(fileURLWithPath: file))
+        #expect(records.load() == .record(record))
+        #expect(record.returned == nil)
+    }
+
+    /// An earlier version meets a record of this one. It has to understand the part that it knows.
+    @Test func earlierVersionsCanReadTheRecord() throws {
+        struct Earlier: Decodable {
+            var version: Int
+            var bootSession: String?
+            var fans: [FanID]
+        }
+        try records.save(OwnershipRecord(bootSession: "boot", fans: record.fans, returned: [FanID(0)]))
+        let earlier = try JSONDecoder().decode(Earlier.self, from: Data(contentsOf: URL(fileURLWithPath: file)))
+        #expect(earlier.version == 1)
+        #expect(earlier.bootSession == "boot")
+        #expect(earlier.fans == record.fans)
+    }
+
+    /// The new record cannot be written completely, or cannot take the place of the old one.
+    @Test func aFailedUpdateKeepsTheOldRecord() throws {
+        try records.save(record)
+        // Something that cannot be removed like a file is in the way of the new one.
+        try FileManager.default.createDirectory(atPath: file + ".new/full", withIntermediateDirectories: true)
+        let known = OwnershipRecord(bootSession: "boot", fans: record.fans, returned: record.fans)
+        #expect(throws: (any Error).self) { try records.save(known) }
+        #expect(records.load() == .record(record))
+        try FileManager.default.removeItem(atPath: file + ".new")
+        try records.save(known)
+        #expect(records.load() == .record(known))
+    }
+
     @Test func onlyTheOwnerCanReadIt() throws {
         try records.save(record)
         #expect(try permissions(directory) == 0o700)
@@ -54,6 +99,8 @@ import Testing
         "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":12}]}",
         "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":-1}]}",
         "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":0},{\"index\":0}]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":0}],\"returned\":[{\"index\":1}]}",
+        "{\"version\":1,\"bootSession\":\"boot\",\"fans\":[{\"index\":0}],\"returned\":\"all\"}",
     ])
     func damagedRecordsAreNeitherTrustedNorIgnored(content: String) throws {
         try records.save(record)

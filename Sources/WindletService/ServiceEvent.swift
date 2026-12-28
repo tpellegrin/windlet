@@ -11,15 +11,16 @@ public enum ServiceEvent: Hashable, Sendable {
     /// that keep it.
     case releasing(ReleaseReason)
     case handoffConfirmed(HandoffTiming, attempts: Int)
-    /// Every fan came back, and at least one was forced again before the second look. Windlet lets
-    /// go of it; the report shows another controller.
-    case fansTakenAfterReturn
-    case handoffUnconfirmed(attempts: Int)
+    /// The attempts are used up, or nothing is left to write. Contested fans had come back and were out
+    /// again before that was confirmed. Nobody can say who has them, so Windlet leaves them alone.
+    case handoffUnconfirmed(attempts: Int, contested: [FanID])
     /// A session ended while macOS had the fans anyway.
     case sessionEnded(ReleaseReason)
     /// The record a previous instance left behind is from before the last restart of the Mac.
     case staleRecordIgnored
     case recordClearFailed
+    /// It still says that Windlet had the fans, but not that it has seen them back.
+    case recordUpdateFailed
 
     public var summary: String {
         switch self {
@@ -33,16 +34,17 @@ public enum ServiceEvent: Hashable, Sendable {
             "Returning the fans to macOS. \(reason.summary)"
         case .handoffConfirmed(let timing, let attempts):
             "macOS has the fans, confirmed by reading both (\(timing.toConfirmation.inSeconds.tenthsText) s, \(attempts) attempt\(attempts == 1 ? "" : "s"))"
-        case .fansTakenAfterReturn:
-            "Windlet returned the fans, and another app took them right away"
-        case .handoffUnconfirmed(let attempts):
-            "The return to macOS is NOT confirmed after \(attempts) attempts"
+        case .handoffUnconfirmed(let attempts, let contested):
+            "The return to macOS is NOT confirmed after \(attempts) attempt\(attempts == 1 ? "" : "s")"
+                + contested.map { ". \($0) had come back and is out again" }.joined()
         case .sessionEnded(let reason):
             "Session ended. \(reason.summary)"
         case .staleRecordIgnored:
             "Found an ownership record from before the last restart of this Mac and removed it"
         case .recordClearFailed:
             "The ownership record could not be removed"
+        case .recordUpdateFailed:
+            "The ownership record could not be updated"
         }
     }
 

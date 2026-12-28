@@ -108,7 +108,7 @@ public enum FanServiceProgram {
                 listeners.forEach { $0.activate() }
                 let now = clock.now()
                 if let since = stopRequested.withLock({ $0 }) {
-                    return await !service.isHandedOver && now.since(since) < stopLimit
+                    return await !service.hasNothingToWaitFor && now.since(since) < stopLimit
                 }
                 let isIdle = await service.isIdle
                 let isConnected = listeners.contains { $0.activeConnections > 0 }

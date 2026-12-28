@@ -56,7 +56,8 @@ public actor ControlService {
         case none
         case holding([FanVerifier])
         case returning(Handoff)
-        /// Every attempt was used up without proof that macOS has the fans.
+        /// Every attempt was used up without proof that macOS has the fans, or a fan is out that Windlet
+        /// must not write to any more.
         case unconfirmed(Handoff)
     }
 
@@ -251,7 +252,7 @@ public actor ControlService {
         settle()
     }
 
-    /// Ends everything before the process exits. Keep calling `tick()` until `isHandedOver`.
+    /// Ends everything before the process exits. Keep calling `tick()` until `hasNothingToWaitFor`.
     public nonisolated func stop() async {
         await promptly { service in
             service.isStopping = true
@@ -292,6 +293,13 @@ public actor ControlService {
     public var isHandedOver: Bool {
         if case .none = control { return true }
         return false
+    }
+
+    /// True when it makes no sense to hold up the Mac's sleep or the end of this process for the fans:
+    /// macOS has them, or Windlet only watches those that are out.
+    public var hasNothingToWaitFor: Bool {
+        guard case .unconfirmed(let handoff) = control else { return isHandedOver }
+        return !handoff.contested.isEmpty && handoff.toReturn.isEmpty
     }
 
     /// True when the process could end now without anyone noticing.
@@ -339,6 +347,7 @@ public actor ControlService {
         } catch {
             telemetry = assessor.failure(error)
         }
+        compareReadingWithHandoff()
         // A changed or unreadable fan layout is discovered afresh, but never while holding fans.
         let needsRediscovery = telemetry.problems.contains {
             switch $0 {

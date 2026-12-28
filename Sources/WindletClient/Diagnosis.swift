@@ -161,18 +161,19 @@ public struct Diagnosis: Codable, Sendable {
     }
 
     private static func authority(_ evidence: Evidence) -> Finding {
-        let report = evidence.second
-        let level: Level = switch report.authority {
-        case .macOS: .ok
-        case .windlet, .returning, .otherController: .note
-        case .unknown, .unconfirmed: .problem
-        }
-        // This process cannot tell its own service's work from anyone else's.
+        var report = evidence.second
+        // This process cannot tell its own service's work from anyone else's. The service can, or knows
+        // that nobody can.
         if report.authority == .otherController, case .success(let service)? = evidence.service,
-           service.authority == .windlet {
-            return Finding("Fan control", .ok, service.authorityText)
+           [.windlet, .returning, .unconfirmed].contains(service.authority) {
+            report = service
         }
-        return Finding("Fan control", level, report.authorityText)
+        return switch report.authority {
+        case .macOS, .windlet: Finding("Fan control", .ok, report.authorityText)
+        case .returning, .otherController: Finding("Fan control", .note, report.authorityText)
+        case .unknown: Finding("Fan control", .problem, report.authorityText)
+        case .unconfirmed: Finding("Fan control", .problem, "\(report.authorityText) \(report.returnAdvice)")
+        }
     }
 
     private static func otherTools(_ evidence: Evidence) -> Finding {

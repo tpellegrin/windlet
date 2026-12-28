@@ -55,7 +55,7 @@ extension StatusReport.Transition {
         case .armed: "Adaptive started"
         case .tookOver: "Windlet took over the fans"
         case .returned: "macOS got the fans back"
-        case .takenByOthers: "Another app took the fans after Windlet let go"
+        case .takenByOthers: "A fan was out again right after Windlet let go"
         case .returnFailed: "The return to macOS was not confirmed"
         case .ended: "Adaptive ended"
         }

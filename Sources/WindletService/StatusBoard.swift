@@ -10,7 +10,7 @@ public final class StatusBoard: Sendable {
         var takenAt: MonotonicInstant?
         var publishedAt: MonotonicInstant
         var request: ControlService.PendingRequest?
-        var isHandedOver = true
+        var hasNothingToWaitFor = true
     }
 
     /// Older than this, the last known state is no longer presented as the current one.
@@ -28,18 +28,19 @@ public final class StatusBoard: Sendable {
         _ report: StatusReport,
         takenAt: MonotonicInstant?,
         request: ControlService.PendingRequest?,
-        isHandedOver: Bool
+        hasNothingToWaitFor: Bool
     ) {
         let now = clock.now()
         entry.withLock {
             $0 = Entry(
-                report: report, takenAt: takenAt, publishedAt: now, request: request, isHandedOver: isHandedOver
+                report: report, takenAt: takenAt, publishedAt: now, request: request,
+                hasNothingToWaitFor: hasNothingToWaitFor
             )
         }
     }
 
-    /// True when Windlet had nothing left to return at the last report.
-    var isHandedOver: Bool { entry.withLock { $0.isHandedOver } }
+    /// See `ControlService.hasNothingToWaitFor`. As of the last report.
+    var hasNothingToWaitFor: Bool { entry.withLock { $0.hasNothingToWaitFor } }
 
     /// The answer to a status request. The app also learns about a request waiting for it, and what it
     /// needs to start or renew a session.

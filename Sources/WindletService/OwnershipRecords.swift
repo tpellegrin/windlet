@@ -8,10 +8,15 @@ public struct OwnershipRecord: Codable, Hashable, Sendable {
     /// The boot in which the record was written. Nil if macOS did not say.
     public var bootSession: String?
     public var fans: [FanID]
+    /// Those of them that macOS has had again since, after a return that the firmware accepted. If one of
+    /// them is forced now, that may be somebody else's doing. Nil if none is known, as in every record of
+    /// an earlier version. Those versions ignore this field.
+    public var returned: [FanID]?
 
-    public init(bootSession: String?, fans: [FanID]) {
+    public init(bootSession: String?, fans: [FanID], returned: [FanID]? = nil) {
         self.bootSession = bootSession
         self.fans = fans
+        self.returned = returned
     }
 
     /// True only if the Mac has certainly been restarted since. The fans then start in automatic mode,

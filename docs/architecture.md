@@ -92,15 +92,26 @@ macfan also tuned its own gain while running. Compared on the same simulated loa
 
 ## Returning the fans
 
-A return is a small state machine of its own. It writes to every fan that has not come back, reads them all, and is done only when two looks at least half a second apart find that macOS has every fan. Fans report that as mode 0 or, at rest, as mode 3; `FanMode.belongsToMacOS` is the one place that decides it, and [validation.md](validation.md#fan-modes) says how much is known about these values. If the return fails after five attempts, the report says so, no new session can start, and slower attempts continue for about five minutes.
+A return is a small state machine of its own, `Handoff`. It writes to every fan that has not come back, reads them all, and is done only when two looks in a row, at least half a second apart, find that macOS has every fan. Fans report that as mode 0 or, at rest, as mode 3; `FanMode.belongsToMacOS` is the one place that decides it, and [validation.md](validation.md#fan-modes) says how much is known about these values. If the return fails after five attempts, the report says so, no new session can start, and slower attempts continue for about five minutes.
+
+For each fan, `Handoff` keeps three things apart: that a command was tried, that the firmware accepted it, and that macOS was seen with the fan afterwards. They decide who may be written to:
+
+| Accepted | Seen back since | Forced now | |
+| --- | --- | --- | --- |
+| No | – | Yes | Nobody but Windlet can have done that. The attempts go on |
+| Yes | No | Yes | The same. The command may need time, or be ignored |
+| Yes | Yes | Yes | Contested. Another app may have the fan, or the look was wrong. Windlet only watches |
+| Any | Any | No | Nothing to write. It takes two such looks at every fan in a row to end the return |
+
+A complete reading between two looks can contradict them, but it does not count as one of the two.
 
 "The fans are with macOS" and "Adaptive is over" are two statements. The app and the tool say the second one only after the service has answered the stop.
 
-Before the first write of a session, the service saves a record that it has the fans. A service that starts and finds such a record begins with the return before it accepts any connection. It looks first and writes only to fans that are not back yet. If it cannot write or read, the record stays, and so does the fault in every report. A record is ignored only if it certainly comes from before the last restart of the Mac.
+Before the first write of a session, the service saves a record that it has the fans. A service that starts and finds such a record begins with the return before it accepts any connection. It looks first and writes only to fans that are not back yet. As soon as a fan has been seen back after an accepted return, the record says that as well, so a new process treats a contested fan the way the old one did. Records of earlier versions lack this field, and earlier versions ignore it; both mean that every fan is Windlet's. If the service cannot write or read, the record stays, and so does the fault in every report. A record is ignored only if it certainly comes from before the last restart of the Mac.
 
 ## When the service runs
 
-launchd starts the service when the Mac starts, when the app or the tool connects, and after a crash. It ends by itself half a minute after the last client has gone, but never with a session or with fans that still have to be returned. After an update it does so even while an app is connected, so that the next connection reaches the new program. That is why nobody has to restart anything after replacing the app.
+launchd starts the service when the Mac starts, when the app or the tool connects, and after a crash. It ends by itself half a minute after the last client has gone, but never with a session or with a return that is not confirmed. After an update it does so even while an app is connected, so that the next connection reaches the new program. That is why nobody has to restart anything after replacing the app.
 
 ## Concurrency
 

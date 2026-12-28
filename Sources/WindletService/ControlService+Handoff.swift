@@ -1,30 +1,9 @@
 import WindletCore
 
-/// The return of the fans to macOS, tracked until the fans themselves confirm it.
-struct Handoff {
-    /// Empty as long as nobody knows which fans Windlet may have had.
-    var fans: [FanID]
-    /// When the reason for the return came up. Durations count from here.
-    let requestedAt: MonotonicInstant
-    let startedAt: MonotonicInstant
-    var attempts = 0
-    var lateAttempts = 0
-    var firstAttemptAt: MonotonicInstant?
-    /// Fans this process has asked for automatic mode at least once.
-    var released: Set<FanID> = []
-    /// Fans that have reported automatic mode. They are not written to again.
-    var returned: Set<FanID> = []
-    /// When the first of an unbroken row of looks had found every fan in automatic mode.
-    var automaticSince: MonotonicInstant?
-    /// Whether every fan answered at the last look.
-    var isInContact = true
-    var nextStep: MonotonicInstant
-}
-
 extension ControlService {
     func beginHandoff(of fans: [FanID], since event: MonotonicInstant? = nil) {
         let now = clock.now()
-        advance(Handoff(fans: fans, requestedAt: event ?? now, startedAt: now, nextStep: now))
+        advance(Handoff(fans: fans, bootSession: configuration.bootSession, requestedAt: event ?? now, now: now))
     }
 
     func continueHandoff() {
@@ -35,15 +14,19 @@ extension ControlService {
         }
     }
 
-    /// Someone asked again after every attempt was used up. Start over with a fresh set, for the fans
-    /// that are still missing.
-    func retryHandoff(since event: MonotonicInstant) {
-        guard case .unconfirmed(let previous) = control else { return }
-        let now = clock.now()
-        var handoff = Handoff(fans: previous.fans, requestedAt: event, startedAt: now, nextStep: now)
-        handoff.released = previous.released
-        handoff.returned = previous.returned
-        advance(handoff)
+    /// Someone asks for System while a return is still open. Once every attempt was used up, this starts
+    /// over with a fresh set for the fans that are still missing.
+    ///
+    /// - Parameter includingContested: whether that person wants the fans back even from another app.
+    func retryHandoff(since event: MonotonicInstant, includingContested: Bool) {
+        guard var handoff = control.handoff else { return }
+        if includingContested, writer != nil { handoff.askAgain(atMost: configuration.lateRetryLimit) }
+        if case .unconfirmed = control {
+            handoff.startOver(since: event, now: clock.now())
+            advance(handoff)
+        } else {
+            control = .returning(handoff)
+        }
     }
 
     /// A previous instance may have died with the fans in its hands. Return them, and nothing more:
@@ -53,26 +36,30 @@ extension ControlService {
     /// keeps the record, says so, and refuses new sessions, instead of taking the forced fans for
     /// somebody else's.
     func recoverPreviousOwnership() {
-        let fans: [FanID]
+        // An unreadable record says neither which fans Windlet had nor which of them it has seen back.
+        var record = OwnershipRecord(bootSession: nil, fans: [])
         switch records.load() {
         case .none:
             return
-        case .record(let record) where record.isFromEarlierBoot(than: configuration.bootSession):
+        case .record(let stored) where stored.isFromEarlierBoot(than: configuration.bootSession):
             log(.staleRecordIgnored)
             clearRecord()
             return
-        case .record(let record):
-            fans = record.fans
+        case .record(let stored):
+            record = stored
         case .unreadable:
-            fans = []
+            break
         }
         lastRelease = (.recoveredAfterRestart, isConfirmed: false)
         log(.releasing(.recoveredAfterRestart))
         let now = clock.now()
-        var handoff = Handoff(fans: fans, requestedAt: now, startedAt: now, nextStep: now)
+        var handoff = Handoff(
+            fans: record.fans, bootSession: configuration.bootSession ?? record.bootSession,
+            cameBack: record.returned ?? [], requestedAt: now, now: now
+        )
         // Look before writing. Fans that macOS has already are left alone.
         identifyFans(&handoff)
-        _ = check(&handoff)
+        _ = look(&handoff)
         advance(handoff)
     }
 
@@ -89,12 +76,15 @@ extension ControlService {
         guard clock.now() >= previous.nextStep else { return }
         var handoff = previous
         letGo(&handoff)
-        if let outcome = check(&handoff) { return finish(handoff, outcome) }
+        if look(&handoff) { return finish(handoff) }
 
         let now = clock.now()
         guard now.since(handoff.startedAt) < configuration.handoffDeadline else { return reportUnconfirmed(handoff) }
-        if !handoff.fans.isEmpty, handoff.returned.count == handoff.fans.count {
-            // Nothing left to write, only to look once more.
+        if !handoff.fans.isEmpty, handoff.toReturn.isEmpty {
+            // Nothing left to write, only to look. A single look can be wrong, so a fan has to stay out
+            // for a moment before anyone is alarmed.
+            let isOutForLong = handoff.contestedSince.map { now.since($0) >= configuration.recheck * 2 } ?? false
+            if isOutForLong { return reportUnconfirmed(handoff) }
             handoff.nextStep = now + configuration.recheck
         } else if handoff.attempts <= configuration.handoffRetries.count {
             handoff.nextStep = now + configuration.handoffRetries[max(handoff.attempts - 1, 0)]
@@ -106,17 +96,17 @@ extension ControlService {
 
     private func letGo(_ handoff: inout Handoff) {
         identifyFans(&handoff)
-        let remaining = handoff.fans.filter { !handoff.returned.contains($0) }
+        let fans = handoff.toReturn
         // Not knowing the fans counts as a failed attempt. Otherwise it would go on without an end.
-        guard !remaining.isEmpty || handoff.fans.isEmpty else { return }
+        guard !fans.isEmpty || handoff.fans.isEmpty else { return }
         handoff.attempts += 1
         guard let writer else { return }
         handoff.firstAttemptAt = handoff.firstAttemptAt ?? clock.now()
-        for fan in remaining {
+        for fan in fans {
             // Failures are expected here and answered by the next attempt. One stubborn fan must
             // not keep the other from being returned.
-            try? writer.returnToAutomatic(fan)
-            handoff.released.insert(fan)
+            let isAccepted = (try? writer.returnToAutomatic(fan)) != nil
+            handoff.didWrite(to: fan, isAccepted: isAccepted)
             heartbeat.beat()
         }
     }
@@ -124,7 +114,7 @@ extension ControlService {
     /// Report the fault and make sure nothing takes over again on its own.
     private func reportUnconfirmed(_ previous: Handoff) {
         var handoff = previous
-        log(.handoffUnconfirmed(attempts: handoff.attempts))
+        log(.handoffUnconfirmed(attempts: handoff.attempts, contested: handoff.contested))
         handoff.nextStep = clock.now() + configuration.lateRetryInterval
         control = .unconfirmed(handoff)
         session = nil
@@ -135,15 +125,16 @@ extension ControlService {
     /// last late attempt it only looks. If macOS gets the fans back some other way, it says so.
     private func watch(_ previous: Handoff) {
         var handoff = previous
-        var outcome = check(&handoff)
+        var isConfirmed = look(&handoff)
         if handoff.isInContact, !previous.isInContact { tryAgainSoon(&handoff) }
-        if outcome == nil, clock.now() >= handoff.nextStep, handoff.lateAttempts < configuration.lateRetryLimit {
+        let hasWork = handoff.fans.isEmpty || !handoff.toReturn.isEmpty
+        if !isConfirmed, hasWork, clock.now() >= handoff.nextStep, handoff.lateAttempts < configuration.lateRetryLimit {
             letGo(&handoff)
             handoff.lateAttempts += 1
             handoff.nextStep = clock.now() + configuration.lateRetryInterval
-            outcome = check(&handoff)
+            isConfirmed = look(&handoff)
         }
-        if let outcome { finish(handoff, outcome) } else { control = .unconfirmed(handoff) }
+        if isConfirmed { finish(handoff) } else { control = .unconfirmed(handoff) }
     }
 
     /// What stood in the way is gone. Earlier attempts could not have worked, so there is a new one
@@ -159,76 +150,76 @@ extension ControlService {
         control = .unconfirmed(handoff)
     }
 
-    private enum HandoffOutcome { case confirmed, takenByOthers }
-
-    /// Reads every fan's mode. Confirmed means that two looks in a row, some time apart, have found
-    /// all of them in automatic mode. Nil means that it is too early to say.
-    private func check(_ handoff: inout Handoff) -> HandoffOutcome? {
-        guard !handoff.fans.isEmpty else { return nil }
+    /// Reads every fan's mode. True once the return is confirmed.
+    private func look(_ handoff: inout Handoff) -> Bool {
+        guard !handoff.fans.isEmpty else { return false }
         let startedAt = clock.now()
         var modes: [FanID: FanMode] = [:]
         for fan in handoff.fans { modes[fan] = try? reader.mode(of: fan) }
-        handoff.isInContact = modes.count == handoff.fans.count
         // These looks are newer than the last full reading, and the next one may take a while.
         telemetry = telemetry.updating(modes: modes)
-        for (fan, mode) in modes {
-            if mode.belongsToMacOS {
-                handoff.returned.insert(fan)
-            } else if mode == .forced, !handoff.released.contains(fan) {
-                // It looked automatic after a restart, and nobody had touched it yet. This can still be
-                // the last command of the previous instance taking effect, so it gets returned.
-                handoff.returned.remove(fan)
-            }
-        }
-        guard handoff.returned.count == handoff.fans.count else {
-            handoff.automaticSince = nil
-            return nil
-        }
-        // A fan that came back and is forced again belongs to someone else now. Windlet's part is
-        // done, and writing once more would be competing.
-        if modes.values.contains(.forced) { return .takenByOthers }
-        // A mode that cannot be read, or not understood, proves nothing either way.
-        guard handoff.fans.allSatisfy({ modes[$0]?.belongsToMacOS == true }) else {
-            handoff.automaticSince = nil
-            return nil
-        }
-        // Two looks count only if they are apart. The firmware may change its mind in between.
-        guard let since = handoff.automaticSince else {
-            handoff.automaticSince = clock.now()
-            return nil
-        }
-        return startedAt.since(since) >= configuration.recheck ? .confirmed : nil
+        if handoff.look(modes, from: startedAt, to: clock.now(), apart: configuration.recheck) { return true }
+        updateRecord(&handoff)
+        return false
     }
 
-    private func finish(_ handoff: Handoff, _ outcome: HandoffOutcome) {
+    /// A complete reading came in between two looks.
+    func compareReadingWithHandoff() {
+        guard var handoff = control.handoff else { return }
+        var modes: [FanID: FanMode] = [:]
+        for fan in telemetry.fans { modes[fan.id] = fan.mode }
+        handoff.note(modes, at: clock.now())
+        updateRecord(&handoff)
+        if case .unconfirmed = control { control = .unconfirmed(handoff) } else { control = .returning(handoff) }
+    }
+
+    /// Should this process die, the next one has to know which fans it must not write to. If that cannot
+    /// be stored, the record stays as it was, and the next process returns all of them.
+    private func updateRecord(_ handoff: inout Handoff) {
+        guard handoff.cameBack != handoff.recordedCameBack else { return }
+        do {
+            try records.save(OwnershipRecord(
+                bootSession: handoff.bootSession, fans: handoff.fans, returned: handoff.cameBack.sorted()
+            ))
+            handoff.recordedCameBack = handoff.cameBack
+        } catch {
+            if !handoff.hasReportedRecordFailure { log(.recordUpdateFailed) }
+            handoff.hasReportedRecordFailure = true
+        }
+    }
+
+    /// The only way for a return to end, and the only place that forgets who had the fans.
+    private func finish(_ handoff: Handoff) {
         control = .none
         hasVerifiedTakeover = false
         lastDecision = nil
         isInventoryStale = true
-        lastRelease?.isConfirmed = outcome == .confirmed
+        lastRelease?.isConfirmed = true
         clearRecord()
-        let reason = lastRelease.map { StatusReport.Message($0.reason) } ?? StatusReport.Message(.requested)
         let now = clock.now()
-        switch outcome {
-        case .confirmed:
-            log(.handoffConfirmed(
-                HandoffTiming(
-                    toFirstAttempt: handoff.firstAttemptAt?.since(handoff.requestedAt),
-                    toAllAutomatic: (handoff.automaticSince ?? now).since(handoff.requestedAt),
-                    toConfirmation: now.since(handoff.requestedAt)
-                ),
-                attempts: handoff.attempts
-            ))
-            note(.returned, reason)
-        case .takenByOthers:
-            log(.fansTakenAfterReturn)
-            note(.takenByOthers, reason)
-        }
+        log(.handoffConfirmed(
+            HandoffTiming(
+                toFirstAttempt: handoff.firstAttemptAt?.since(handoff.requestedAt),
+                toAllAutomatic: (handoff.automaticSince ?? now).since(handoff.requestedAt),
+                toConfirmation: now.since(handoff.requestedAt)
+            ),
+            attempts: handoff.attempts
+        ))
+        note(.returned, lastRelease.map { StatusReport.Message($0.reason) } ?? StatusReport.Message(.requested))
         // Say so right away. The reading that follows may take a while.
         publish()
     }
 
     private func clearRecord() {
         do { try records.clear() } catch { log(.recordClearFailed) }
+    }
+}
+
+extension ControlService.Control {
+    var handoff: Handoff? {
+        switch self {
+        case .returning(let handoff), .unconfirmed(let handoff): handoff
+        case .none, .holding: nil
+        }
     }
 }

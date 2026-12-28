@@ -308,6 +308,29 @@ import Testing
         #expect(await session.takeoverCount == 1)
     }
 
+    /// Windlet only watches such a fan, so there is nothing that macOS could wait for. Otherwise every
+    /// sleep would take ten seconds longer while another app has the fans.
+    @Test func aContestedFanDoesNotHoldUpSleep() async throws {
+        let session = try await SimulatedSession.inControl()
+        await session.send(.release(quitting: false))
+        session.mac.takeFansElsewhere(rpm: 3000)
+        await session.run(for: .seconds(5))
+        #expect(await session.report.authority == .unconfirmed)
+        let writes = session.mac.writes.count
+        let start = session.mac.elapsed
+        await loop(for: session).prepareForSleep(atMost: .seconds(10))
+        #expect((session.mac.elapsed - start).inSeconds <= 0.1)
+        #expect(await !session.service.isHandedOver, "still not settled")
+        #expect(await session.service.hasNothingToWaitFor, "and no reason to delay the end of the process")
+
+        session.mac.sleep(for: .seconds(3600))
+        await session.wake()
+        await session.run(for: .seconds(60))
+        #expect(session.mac.writes.count == writes)
+        #expect(await session.report.authority == .unconfirmed)
+        #expect(session.mac.load() != .none)
+    }
+
     /// A hardware call hangs just when macOS announces sleep. The answer must not depend on it.
     @Test(.timeLimit(.minutes(1)))
     func aStuckCallDoesNotKeepTheMacAwake() async throws {

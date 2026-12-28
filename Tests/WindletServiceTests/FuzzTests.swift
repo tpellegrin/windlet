@@ -70,10 +70,9 @@ import Testing
             case .tookOver: "took-over"
             case .protecting: "protecting"
             case .handoffConfirmed: "confirmed"
-            case .fansTakenAfterReturn: "taken-after-return"
             case .handoffUnconfirmed: "unconfirmed"
             case .releasing(let reason): reason.code
-            case .sessionBegan, .sessionEnded, .staleRecordIgnored, .recordClearFailed: nil
+            case .sessionBegan, .sessionEnded, .staleRecordIgnored, .recordClearFailed, .recordUpdateFailed: nil
             }
         }
     }

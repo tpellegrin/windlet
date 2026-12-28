@@ -201,7 +201,8 @@ extension ControlService {
         // If there is nothing to return, the answer still has to describe the fans as they are now.
         if isHandedOver { readTelemetry() }
         endSession(reason, since: arrivedAt)
-        retryHandoff(since: arrivedAt)
+        // Whoever only quits has not asked for fans that may belong to another app by now.
+        retryHandoff(since: arrivedAt, includingContested: reason == .requested)
     }
 
     // MARK: - Requests from the command line to the app

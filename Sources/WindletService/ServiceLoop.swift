@@ -47,8 +47,9 @@ public final class ServiceLoop: Sendable {
         }
     }
 
-    /// Returns the fans before the Mac sleeps. Comes back once the return is confirmed, and after
-    /// `limit` in any case: macOS does not wait forever, and a stuck hardware call might.
+    /// Returns the fans before the Mac sleeps. Comes back once the return is confirmed or nothing more
+    /// can be done for it, and after `limit` in any case: macOS does not wait forever, and a stuck
+    /// hardware call might.
     public func prepareForSleep(atMost limit: Duration) async {
         let hasBegun = OSAllocatedUnfairLock(initialState: false)
         Task { [service] in
@@ -56,7 +57,7 @@ public final class ServiceLoop: Sendable {
             hasBegun.withLock { $0 = true }
         }
         let start = service.clock.now()
-        while !(hasBegun.withLock { $0 } && service.board.isHandedOver), service.clock.now().since(start) < limit {
+        while !(hasBegun.withLock { $0 } && service.board.hasNothingToWaitFor), service.clock.now().since(start) < limit {
             try? await pause(.milliseconds(50))
         }
     }

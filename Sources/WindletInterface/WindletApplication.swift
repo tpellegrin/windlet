@@ -71,8 +71,8 @@ public final class WindletApplication: NSObject, NSApplicationDelegate {
             ? "This is the simulation. No real fan is affected."
             : (isStopUnanswered
                 ? "A working service ends Adaptive within ten seconds after Windlet quits"
-                : "The fan service keeps trying for a few minutes after Windlet quits")
-                + ", but nobody would tell you the result. \(StatusReport.unconfirmedAdvice)"
+                : "The fan service stays, keeps watching and tries again where it safely can")
+                + ", but nobody would tell you the result. \(shell.model.report.returnAdvice)"
         alert.addButton(withTitle: "Keep Windlet Open")
         alert.addButton(withTitle: "Quit Anyway")
         NSApplication.shared.activate(ignoringOtherApps: true)

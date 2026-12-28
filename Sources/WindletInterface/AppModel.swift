@@ -387,6 +387,7 @@ final class AppModel: ObservableObject {
                 }
             } else if !isStopUnanswered, serviceFailure == nil {
                 switch report.authority {
+                // The service blames another app only if it has nothing left to return itself.
                 case .macOS, .otherController: if report.session == nil { return true }
                 case .unconfirmed: return false
                 case .windlet, .returning, .unknown: break
@@ -499,7 +500,7 @@ final class AppModel: ObservableObject {
                 notice = "The fan service stays, because it did not say that it is done. \(serviceFailure.summary) "
                     + "Turn it off under Login Items in System Settings, restart the Mac and remove it then."
             } else {
-                notice = "The fan service stays until macOS has the fans back. \(StatusReport.unconfirmedAdvice)"
+                notice = "The fan service stays until macOS has the fans back. \(report.returnAdvice)"
             }
             return
         }

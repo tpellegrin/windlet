@@ -167,6 +167,23 @@ import Testing
         #expect(output.errorText.contains("shut the Mac down"))
     }
 
+    /// The return does not work, but one look says that macOS has the fan.
+    @Test func systemDoesNotBlameAnotherAppForAFailure() async throws {
+        await session.start()
+        try await session.begin(.standard)
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        #expect(await session.run(for: .seconds(60)) { $0.authority == .windlet })
+        session.mac.configure {
+            $0.ignoresReturnOf = [1]
+            $0.looksAtReturn[1] = SimulatedMac.Looks([.mode(.automatic)])
+        }
+        #expect(await program().run(["system"]) == .notWithSystem)
+        #expect(session.mac.modes == [0, 1])
+        #expect(output.errorText.contains("not confirmed"))
+        #expect(!output.errorText.contains("Another app controls the fans"), "nobody knows that")
+        #expect(await program().run(["status"]) == .notWithSystem)
+    }
+
     @Test func systemWorksWithoutAService() async {
         #expect(await program(hasService: false).run(["system"]) == .success)
         session.mac.takeFansElsewhere(rpm: 3000)
@@ -416,6 +433,33 @@ import Testing
         let diagnosis = await diagnose { $0.host.model = "Mac16,1" }
         #expect(!diagnosis.hasProblems)
         #expect(level("Sensors", in: diagnosis) == .note)
+    }
+
+    /// `doctor` sees a forced fan and nothing else. Its own service knows more.
+    @Test func theServiceKnowsWhoseFansTheyAre() async throws {
+        let session = SimulatedSession()
+        await session.start()
+        try await session.begin(.standard)
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        #expect(await session.run(for: .seconds(60)) { $0.authority == .windlet })
+        let monitor = session.mac.makeService(blockers: [.developmentBuild], canWrite: false)
+        await monitor.start()
+        let direct = monitor.board.report()
+        #expect(direct.authority == .otherController)
+
+        var service = await session.report
+        #expect(level("Fan control", in: await diagnose { ($0.second, $0.service) = (direct, .success(service)) }) == .ok)
+        await session.send(.release(quitting: false))
+        session.mac.takeFansElsewhere(rpm: 3000)
+        await session.run(for: .seconds(5))
+        service = await session.report
+        #expect(service.authority == .unconfirmed)
+        let diagnosis = await diagnose { ($0.second, $0.service) = (direct, .success(service)) }
+        #expect(level("Fan control", in: diagnosis) == .problem)
+        let text = try #require(diagnosis.findings.first { $0.subject == "Fan control" }?.text)
+        #expect(text.contains("not confirmed") && text.contains("Another app may have them"), "\(text)")
+        // Without a service that knows better, forced fans are somebody else's.
+        #expect(level("Fan control", in: await diagnose { $0.second = direct }) == .note)
     }
 
     @Test func anImpostorServiceIsAProblem() async {

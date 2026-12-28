@@ -90,6 +90,7 @@ public final class SimulatedMac: Sendable {
         /// The last command each fan got about its mode, and its place among the writes.
         var modeCommands: [Int: (number: Int, isForced: Bool)] = [:]
         var falseLooks: [FalseLook] = []
+        var fansTakenElsewhere: Set<Int> = []
         var readings: [String: Float] = [:]
         var forcedTime: Duration = .zero
         var storedOwnership = StoredOwnership.none
@@ -160,7 +161,10 @@ public final class SimulatedMac: Sendable {
 
     /// The firmware, or anyone else, puts a fan back into automatic mode.
     public func reclaimFan(_ index: Int) {
-        state.withLock { $0.fans[index].mode = 0 }
+        state.withLock {
+            $0.fans[index].mode = 0
+            $0.fansTakenElsewhere.remove(index)
+        }
     }
 
     /// Another program takes both fans.
@@ -169,9 +173,13 @@ public final class SimulatedMac: Sendable {
             for index in state.fans.indices {
                 state.fans[index].mode = 1
                 state.fans[index].target = state.fans[index].limits.clamp(rpm)
+                state.fansTakenElsewhere.insert(index)
             }
         }
     }
+
+    /// The fans that program still has. The service cannot know this. It only sees their modes.
+    public var fansTakenElsewhere: Set<Int> { state.withLock { $0.fansTakenElsewhere } }
 
     /// Starts blocking every hardware call until the returned function is called.
     public func blockCalls() -> @Sendable () -> Void {
@@ -318,11 +326,11 @@ extension SimulatedMac.State {
         case "Md" where payload == [1]:
             note(.takeControl, of: index)
             if faults.refusesControlOf.contains(index) { return Self.answer(result: 0x82) }
-            if !faults.ignoresControlOf.contains(index) { fans[index].mode = 1 }
+            if !faults.ignoresControlOf.contains(index) { change(index, toMode: 1) }
         case "Md" where payload == [0]:
             note(.returnToAutomatic, of: index)
             if faults.refusesReturnOf.contains(index) { return Self.answer(result: 0x82) }
-            if !faults.ignoresReturnOf.contains(index) { fans[index].mode = 0 }
+            if !faults.ignoresReturnOf.contains(index) { change(index, toMode: 0) }
         case "Tg" where payload.count == 4:
             let pattern = payload.enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * UInt32($1.offset)) }
             let rpm = Double(Float(bitPattern: pattern))
@@ -333,6 +341,11 @@ extension SimulatedMac.State {
             return Self.answer(result: 0x82)
         }
         return Self.answer()
+    }
+
+    private mutating func change(_ fan: Int, toMode mode: UInt8) {
+        fans[fan].mode = mode
+        fansTakenElsewhere.remove(fan)
     }
 
     private mutating func note(_ kind: SimulatedMac.Write.Kind, of fan: Int) {

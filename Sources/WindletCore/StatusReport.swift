@@ -22,7 +22,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
         case active
         case protecting
         case returning
-        /// The return to macOS could not be confirmed.
+        /// The return to macOS could not be confirmed. A fan may still be out, or be with another app by
+        /// now. Nothing starts until every fan is seen with macOS.
         case unconfirmed
     }
 
@@ -134,7 +135,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
             case tookOver
             /// macOS has the fans again, confirmed by reading them twice.
             case returned
-            /// Windlet let go, and something else took the fans before the return was confirmed.
+            /// Windlet let go, and a fan was forced again before the return was confirmed. Only earlier
+            /// versions of the service send this. They took it for proof of another app.
             case takenByOthers
             case returnFailed
             /// The session ended while Windlet did not have the fans.
@@ -248,6 +250,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
     /// What a person can still do when the fans do not go back. Less work helps whatever the fans do.
     public static let unconfirmedAdvice =
         "End heavy work and try again. If that does not help, save your work and shut the Mac down."
+
+    /// The same for this very state, if more is known about it.
+    public var returnAdvice: String { phase == .unconfirmed ? message.text : Self.unconfirmedAdvice }
 }
 
 extension KeyedDecodingContainer {

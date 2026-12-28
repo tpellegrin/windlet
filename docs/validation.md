@@ -56,12 +56,12 @@ Apple documents none of these values. The first two rows were seen on the Mac ab
 | --- | --- | --- |
 | 0 | Both fans turning under macOS | macOS has the fan |
 | 3 | Both fans at rest with a target of 0, in all 120 readings over 40 minutes, at 48 to 55 °C, and in all 1,751 readings of an hour in the following night | macOS has the fan |
-| 1 | Written by a program that takes the fan over | Something else has it, unless Windlet wrote it |
+| 1 | Written by a program that takes the fan over | Something else has it, unless Windlet wrote it. Until a return is confirmed, nobody can tell |
 | Anything else | Never here. Value 2 is reported as a manual mode of some Macs with a T2 chip | Unknown. Windlet does not take over, and confirms no return |
 
 - [Stats](https://github.com/exelban/stats/blob/master/SMC/smc.swift) treats 0 and 3 as automatic in the same way. The [Linux driver](https://github.com/torvalds/linux/blob/master/drivers/hwmon/macsmc-hwmon.c) writes 1 to take a fan and 0 to give it back, which is also what Windlet does.
 - The [notes of macos-smc-fan](https://github.com/agoodkind/macos-smc-fan/blob/main/docs/research.md) describe 3 as the state in which macOS's thermal management holds the fans. There, writing 1 worked at once on an M1 Pro. Some newer models first need a flag called `Ftst`. This Mac does not have that key, and Windlet does not use such unlocks on any Mac.
-- **Still open, and only the trial can answer it:** whether this firmware lets a program take over fans that are at rest, or turning; which mode the fans report after a return; and how soon macOS steers them again. On an M4 Max, the same project measured 4 to 5 seconds for the last one.
+- **Still open, and only the trial can answer it:** whether this firmware lets a program take over fans that are at rest, or turning; which mode the fans report after a return; whether they ever report 1 again without another program; and how soon macOS steers them again. On an M4 Max, the same project measured 4 to 5 seconds for the last one.
 
 ### Sleep
 
@@ -207,7 +207,7 @@ Then the trial is over for this revision. Do not repeat the step to see whether 
 | What you see | What to do |
 | --- | --- |
 | You want out, for whatever reason | **Return to System** or ⌘R in the app, or `$W system`, or quit Windlet |
-| "Return not confirmed" | Choose **Try Again** once, then run `$W system`. If it still is not confirmed after a minute, shut the Mac down |
+| "Return not confirmed" | Choose **Try Again** once, then run `$W system`. If it still is not confirmed after a minute, shut the Mac down. The same applies if Windlet says that another app may have a fan: during the trial there is none |
 | "Stop not confirmed", or the service does not answer | Windlet keeps asking, and a working service ends the session within ten seconds anyway. A stuck one is ended after about eight and started again. Run `$W status` after a minute. If it does not say that macOS controls the fans, shut the Mac down |
 | "Another app controls the fans" | Windlet has let go. Find the other program and quit it. If there is none, treat it like a return that is not confirmed |
 | The fans stay loud or stand still, whatever Windlet says | Trust your ears. Shut the Mac down |

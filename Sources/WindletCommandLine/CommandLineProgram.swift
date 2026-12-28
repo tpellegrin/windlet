@@ -292,7 +292,7 @@ public struct CommandLineProgram: Sendable {
         case .otherController:
             return refuse([report.authorityText, "Windlet does not have them. Quit that app to return them."], as: .notWithSystem)
         case .windlet, .returning, .unconfirmed:
-            return refuse([report.authorityText, StatusReport.unconfirmedAdvice], as: .notWithSystem)
+            return refuse([report.authorityText, report.returnAdvice], as: .notWithSystem)
         case .unknown:
             return refuse([report.authorityText, report.message.text], as: .notWithSystem)
         }

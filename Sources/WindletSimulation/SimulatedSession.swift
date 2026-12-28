@@ -145,7 +145,7 @@ public actor SimulatedSession {
     public func fallAsleep() async {
         await service.prepareForSleep()
         let limit = mac.elapsed + .seconds(10)
-        while await !service.isHandedOver, mac.elapsed < limit {
+        while await !service.hasNothingToWaitFor, mac.elapsed < limit {
             await passTime(until: limit)
             await handleWhatIsDue()
         }

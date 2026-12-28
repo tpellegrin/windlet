@@ -424,6 +424,81 @@ import Testing
         #expect(rig.model.notice?.contains("stays") == true)
     }
 
+    /// The return does not work, but one look says that macOS has the fan. Whoever quits now has to hear
+    /// that it is not confirmed, and the only program that can still help has to stay.
+    @Test(arguments: [false, true])
+    func oneWrongLookNeitherQuitsNorRemoves(isRefused: Bool) async {
+        let rig = Rig(.signed)
+        await rig.start()
+        await rig.takeOver()
+        rig.mac.configure {
+            if isRefused { $0.refusesReturnOf = [1] } else { $0.ignoresReturnOf = [1] }
+            $0.looksAtReturn[1] = SimulatedMac.Looks([.mode(.automatic)])
+        }
+        #expect(await !rig.model.prepareToQuit())
+        #expect(rig.mac.falseLooks.count == 1)
+        #expect(rig.mac.modes == [0, 1], "the second fan never went back")
+        #expect(rig.model.presentation.title == "Return not confirmed")
+
+        await rig.model.removeService()
+        #expect(rig.setup.calls.isEmpty)
+        #expect(rig.model.notice?.contains("stays") == true)
+        #expect(rig.model.canReturn)
+
+        // The hardware works again, and the button is still there.
+        rig.mac.configure { $0 = SimulatedMac.Faults() }
+        await rig.model.returnToSystem()
+        await rig.run(for: 5)
+        #expect(rig.macOSHasFans)
+        #expect(rig.model.presentation.title == "System")
+        #expect(await rig.model.prepareToQuit())
+        await rig.model.removeService()
+        #expect(rig.setup.calls == ["unregister"])
+    }
+
+    /// Another app takes the fans while they are on their way back. Windlet says what it knows, and does
+    /// not stand in the way for longer than the other app does.
+    @Test func fansThatMayBelongToAnotherAppAreNotForgotten() async {
+        let rig = Rig(.signed)
+        await rig.start()
+        await rig.takeOver()
+        await rig.model.returnToSystem()
+        rig.mac.takeFansElsewhere(rpm: 3000)
+        await rig.run(for: 10)
+        #expect(rig.model.presentation.title == "Return not confirmed")
+        #expect(rig.model.presentation.text.contains("Another app may have them"))
+        #expect(await !rig.model.prepareToQuit())
+        let writes = rig.mac.writes.count
+        await rig.model.startAdaptive()
+        #expect(rig.model.notice == Rejection.handoffPending.summary)
+        await rig.run(for: 60)
+        #expect(rig.mac.writes.count == writes)
+        #expect(rig.mac.fansTakenElsewhere == [0, 1])
+
+        rig.mac.fansTakenElsewhere.forEach(rig.mac.reclaimFan)
+        await rig.run(for: 5)
+        #expect(rig.model.presentation.title == "System")
+        #expect(!rig.model.canReturn)
+        #expect(await rig.model.prepareToQuit())
+    }
+
+    /// Fans that another app took after a confirmed return are none of Windlet's business.
+    @Test func fansOfAnotherAppDoNotKeepTheService() async {
+        let rig = Rig(.signed)
+        await rig.start()
+        await rig.takeOver()
+        await rig.model.returnToSystem()
+        await rig.run(for: 5)
+        rig.mac.takeFansElsewhere(rpm: 3000)
+        await rig.run(for: 5)
+        #expect(rig.model.presentation.title == "Other controller")
+        let writes = rig.mac.writes.count
+        await rig.model.removeService()
+        #expect(rig.setup.calls == ["unregister"])
+        #expect(rig.mac.writes.count == writes)
+        #expect(rig.mac.fansTakenElsewhere == [0, 1])
+    }
+
     @Test func approvalIsNotTakenForGranted() async {
         let rig = Rig(.signed)
         rig.setup.state = .notRegistered

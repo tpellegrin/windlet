@@ -181,17 +181,21 @@ import Testing
         #expect(await session.report.session == nil)
     }
 
-    @Test func aNewControllerAfterTheReturnIsNotMistakenForAFailure() async throws {
+    /// Once macOS has had both fans for two looks in a row, they are anyone's. See `AmbiguousReturnTests`
+    /// for an app that takes them sooner.
+    @Test func aNewControllerAfterAConfirmedReturnIsLeftAlone() async throws {
         let session = try await SimulatedSession.inControl()
         await session.send(.release(quitting: false))
+        #expect(await session.secondsUntilSystem() != nil)
         let writes = session.mac.writes.count
         session.mac.takeFansElsewhere(rpm: 3000)
         await session.run(for: .seconds(30))
         #expect(session.mac.writes.count == writes)
+        #expect(session.mac.fansTakenElsewhere == [0, 1])
         #expect(await session.report.authority == .otherController)
-        #expect(await session.report.lastRelease?.isConfirmed == false)
-        let events = await session.events.map(\.event)
-        #expect(events.last == .fansTakenAfterReturn, "and nobody reads that macOS had been confirmed")
+        #expect(await session.report.lastRelease?.isConfirmed == true, "that much is certain")
+        #expect(session.mac.load() == .none)
+        #expect(await session.service.isIdle)
     }
 
     @Test func refusesToStartWhileTheOldServiceRuns() async {

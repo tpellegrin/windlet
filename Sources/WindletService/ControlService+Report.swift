@@ -3,7 +3,7 @@ import WindletCore
 extension ControlService {
     func publish() {
         board.publish(
-            makeReport(), takenAt: telemetry.takenAt, request: pendingRequest, isHandedOver: isHandedOver
+            makeReport(), takenAt: telemetry.takenAt, request: pendingRequest, hasNothingToWaitFor: hasNothingToWaitFor
         )
     }
 
@@ -102,6 +102,17 @@ extension ControlService {
         switch control {
         case .returning:
             return StatusReport.Message(code: "returning", text: "Waiting for both fans to confirm the return.")
+        case .unconfirmed(let handoff) where !handoff.contested.isEmpty:
+            // One look after the other says the same, whether another app has the fan or it never left.
+            let isOne = handoff.contested.count == 1
+            let names = handoff.contested.map(\.description).joined(separator: " and ")
+            return StatusReport.Message(
+                code: "handoff-contested",
+                text: "\(names) had gone back and \(isOne ? "is" : "are") out again. Another app may have "
+                    + "\(isOne ? "it" : "them"), or the return did not last, so Windlet only watches. If another app "
+                    + "controls the fans, turn that off. If not, end heavy work and try again. If that does not help, "
+                    + "save your work and shut the Mac down."
+            )
         case .unconfirmed:
             return StatusReport.Message(code: "handoff-unconfirmed", text: StatusReport.unconfirmedAdvice)
         case .none, .holding:

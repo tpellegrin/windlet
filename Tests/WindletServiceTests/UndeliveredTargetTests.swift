@@ -170,7 +170,9 @@ import Testing
         #expect(mac.modes[1 - fan] == 0, "at once")
         #expect(await session.run(for: .seconds(15)) { $0.authority == .unconfirmed })
         #expect((mac.elapsed - letGo).inSeconds <= 15)
-        #expect(mac.load() == .record(OwnershipRecord(bootSession: SimulatedMac.bootSession, fans: [FanID(0), FanID(1)])))
+        #expect(mac.load() == .record(OwnershipRecord(
+            bootSession: SimulatedMac.bootSession, fans: [FanID(0), FanID(1)], returned: [FanID(1 - fan)]
+        )))
         #expect(await session.send(
             .begin(BeginSession(policy: .target(70), epoch: await session.epoch))
         ) == .rejected(.handoffPending))
