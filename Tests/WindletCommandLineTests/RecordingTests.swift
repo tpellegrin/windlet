@@ -62,7 +62,7 @@ import Testing
                 guard let text = files[name] else { throw CocoaError(.fileReadNoSuchFile) }
                 return text
             }
-        ))
+        ), startedAt: mac.clock.now())
     }
 
     private var samples: [RecordingLine.Sample] {

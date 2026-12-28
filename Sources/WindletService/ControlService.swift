@@ -64,7 +64,6 @@ public actor ControlService {
     struct PendingRequest: Sendable {
         let request: AdaptiveRequest
         let requester: Peer
-        let expiresAt: MonotonicInstant
         var outcome = AdaptiveRequest.Outcome.waiting
     }
 
@@ -100,11 +99,13 @@ public actor ControlService {
     var assessor = TelemetryAssessor()
     var telemetry = TelemetryAssessment(takenAt: nil)
     var engine: AdaptiveEngine
-    var conditions: HostConditions
+    var conditions: HostConditions {
+        didSet { if conditions.activeUser != oldValue.activeUser { settleRequests() } }
+    }
 
     var session: Session? {
         // A request from the command line is about the situation it was made in.
-        didSet { if session?.id != oldValue?.id { cancelPendingRequest() } }
+        didSet { if session?.id != oldValue?.id { settleRequests() } }
     }
     var control = Control.none
     var hasVerifiedTakeover = false
@@ -121,7 +122,13 @@ public actor ControlService {
     var transitions: [Transition] = []
     private var transitionCount = ControlService.newTransitionCount()
     var connectedApps: Set<Peer> = []
+    /// The latest request from the command line that was passed on, with what came of it.
     var pendingRequest: PendingRequest?
+    /// Requests from the command line count only if they were made after this. A new instance does not
+    /// know what happened before it, so for its first one that is the moment it was created.
+    private(set) var requestsSettledAt: MonotonicInstant
+    /// When the newest request that ever got here in time was made.
+    var newestRequestMadeAt: MonotonicInstant?
 
     /// There is no usable reading, so the next one comes soon and is not cut short.
     private var isReadingOwed = false
@@ -147,6 +154,7 @@ public actor ControlService {
         self.clock = clock
         self.log = log
         engine = AdaptiveEngine(tuning: configuration.tuning)
+        requestsSettledAt = clock.now()
         conditions = HostConditions(power: .unknown)
         hasSleepWarnings = !configuration.needsSleepWarnings
         heartbeat = Heartbeat(clock: awakeClock)
@@ -282,6 +290,13 @@ public actor ControlService {
     /// are waiting here or still on their way.
     func beginEpoch() {
         epoch = Self.newEpoch()
+        settleRequests()
+    }
+
+    /// Whatever was asked for on the command line until now does not count any more: neither the request
+    /// that waits here nor one that has yet to arrive. How long it was on its way makes no difference.
+    func settleRequests() {
+        requestsSettledAt = clock.now()
         cancelPendingRequest()
     }
 

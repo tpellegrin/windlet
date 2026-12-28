@@ -113,8 +113,8 @@ import Testing
     // MARK: - Malformed and hostile payloads
 
     @Test func otherProtocolVersionsAreNamedAsSuch() async {
-        for version in [1, 3] {
-            let expected = ServiceReply.rejected(.incompatibleVersion(expected: 2, received: version))
+        for version in [1, 2, 4] {
+            let expected = ServiceReply.rejected(.incompatibleVersion(expected: 3, received: version))
             #expect(await rawReply(#"{"protocolVersion":\#(version),"command":{"somethingNew":{}}}"#) == expected)
             let request = ServiceRequest(.status, protocolVersion: version)
             #expect(await session.service.handle(request, from: commandLine) == expected)
@@ -123,9 +123,10 @@ import Testing
 
     /// Right after an update, the old service and the new app do not understand each other. Giving the
     /// fans back is the one thing that must work anyway.
-    @Test(arguments: [1, 3])
+    @Test(arguments: [1, 2, 4])
     func theFansCanBeReturnedAcrossVersions(version: Int) async throws {
         let session = try await SimulatedSession.inControl()
+        let earlier = session.mac.request(.target(60))
         let json = #"{"protocolVersion":\#(version),"command":{"release":{"quitting":false}}}"#
         guard case .status(let report, _) = await session.service.handle(Data(json.utf8), from: commandLine) else {
             Issue.record("expected the fans to be returned")
@@ -137,8 +138,37 @@ import Testing
         let start = #"{"protocolVersion":\#(version),"command":{"begin":{"_0":{}},"release":{"quitting":false}}}"#
         #expect(
             await session.service.handle(Data(start.utf8), from: session.app)
-                == .rejected(.incompatibleVersion(expected: 2, received: version))
+                == .rejected(.incompatibleVersion(expected: 3, received: version))
         )
+        // It is as final as any other stop.
+        #expect(await session.send(.requestAdaptive(earlier), from: commandLine) == .rejected(.superseded))
+    }
+
+    /// Without the time it was made nobody can tell whether a request came before a stop. Version 2 did not
+    /// have that yet, so a tool from before an update cannot start anything.
+    @Test func aRequestHasToSayWhenItWasMade() async throws {
+        await session.start()
+        let encoded = try #require(ServiceProtocol.encode(ServiceRequest(.requestAdaptive(session.mac.request(.target(70))))))
+        func reply(version: Int = 3, _ change: (inout [String: Any]) -> Void = { _ in }) async throws -> ServiceReply {
+            var message = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            var command = try #require(message["command"] as? [String: [String: [String: Any]]])
+            change(&command["requestAdaptive"]!["_0"]!)
+            (message["protocolVersion"], message["command"]) = (version, command)
+            return await session.service.handle(try JSONSerialization.data(withJSONObject: message), from: commandLine)
+        }
+        let otherVersion = ServiceReply.rejected(.incompatibleVersion(expected: 3, received: 2))
+        for useless: Any? in [nil, NSNull(), 12.5, "now", [String: Any](), ["offset": [1]], ["offset": "soon"]] {
+            #expect(try await reply { $0["madeAt"] = useless } == .rejected(.malformed))
+            #expect(try await reply(version: 2) { $0["madeAt"] = useless } == otherVersion)
+        }
+        #expect(try await reply(version: 2) == otherVersion)
+        // The ends of the range must not make the service calculate itself to death.
+        #expect(try await reply { $0["madeAt"] = ["offset": [Int64.max, UInt64.max] as [Any]] } == .rejected(.malformed))
+        #expect(try await reply { $0["madeAt"] = ["offset": [Int64.min, 0] as [Any]] } == .rejected(.superseded))
+        guard case .requestQueued = try await reply() else {
+            Issue.record("the examples must differ from a valid request only in the time")
+            return
+        }
     }
 
     /// The report of an earlier version has fewer parts.
@@ -153,14 +183,14 @@ import Testing
     }
 
     @Test(arguments: [
-        "", "null", "[]", "{}", "{\"protocolVersion\":2}", "not json", "{\"protocolVersion\":2,\"command\":{}}",
-        #"{"protocolVersion":2,"command":{"setFanSpeed":{"rpm":9999}}}"#,
-        #"{"protocolVersion":2,"command":{"write":{"key":"F0Tg","value":0}}}"#,
-        #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":20,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
-        #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":85.1,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
-        #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":1e999,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
-        #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":"NaN","style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
-        #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":70,"style":"turbo","runsOnBattery":false},"isSupervised":false}}}}"#,
+        "", "null", "[]", "{}", "{\"protocolVersion\":3}", "not json", "{\"protocolVersion\":3,\"command\":{}}",
+        #"{"protocolVersion":3,"command":{"setFanSpeed":{"rpm":9999}}}"#,
+        #"{"protocolVersion":3,"command":{"write":{"key":"F0Tg","value":0}}}"#,
+        #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":20,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
+        #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":85.1,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
+        #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":1e999,"style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
+        #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":"NaN","style":"balanced","runsOnBattery":false},"isSupervised":false}}}}"#,
+        #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":70,"style":"turbo","runsOnBattery":false},"isSupervised":false}}}}"#,
     ])
     func malformedRequestsAreRefused(json: String) async {
         await session.start()
@@ -171,7 +201,7 @@ import Testing
     @Test func aWellFormedRequestIsAcceptedInTheSameFormat() async throws {
         await session.start()
         let epoch = try #require(await session.epoch)
-        let json = #"{"protocolVersion":2,"command":{"begin":{"_0":{"policy":{"targetCelsius":70,"style":"quiet","runsOnBattery":false},"isSupervised":false,"epoch":\#(epoch)}}}}"#
+        let json = #"{"protocolVersion":3,"command":{"begin":{"_0":{"policy":{"targetCelsius":70,"style":"quiet","runsOnBattery":false},"isSupervised":false,"epoch":\#(epoch)}}}}"#
         guard case .began(_, let report) = await rawReply(json) else {
             Issue.record("the malformed examples must differ from a valid request only in their flaw")
             return
@@ -182,7 +212,7 @@ import Testing
 
     @Test func oversizedRequestsAreNotEvenDecoded() async {
         let padding = String(repeating: " ", count: ServiceProtocol.maximumRequestBytes)
-        #expect(await rawReply(#"{"protocolVersion":2,"command":{"status":{}}}"# + padding) == .rejected(.malformed))
+        #expect(await rawReply(#"{"protocolVersion":3,"command":{"status":{}}}"# + padding) == .rejected(.malformed))
     }
 
     @Test(arguments: [0, -1, 59.9, 86_401, Double.infinity, -Double.infinity, Double.nan])
@@ -190,7 +220,7 @@ import Testing
         await session.start()
         let request = BeginSession(policy: .target(70), timeLimit: seconds, epoch: await session.epoch)
         #expect(await session.send(.begin(request)) == .rejected(.invalidTimeLimit))
-        let forwarded = AdaptiveRequest(policy: .target(70), timeLimit: seconds)
+        let forwarded = session.mac.request(.target(70), timeLimit: seconds)
         #expect(await session.send(.requestAdaptive(forwarded), from: commandLine) == .rejected(.invalidTimeLimit))
     }
 
@@ -216,16 +246,17 @@ import Testing
 
     @Test func aRequestNeedsARunningApp() async {
         await session.service.start()
-        let request = AdaptiveRequest(policy: .target(70))
-        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.appNotRunning))
+        let first = session.mac.request(.target(70))
+        #expect(await session.send(.requestAdaptive(first), from: commandLine) == .rejected(.appNotRunning))
         // Another user's app does not count.
         await session.service.peerConnected(Peer(role: .app, user: 502))
-        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.appNotRunning))
+        let second = session.mac.request(.target(70))
+        #expect(await session.send(.requestAdaptive(second), from: commandLine) == .rejected(.appNotRunning))
     }
 
     @Test func aRequestReachesOnlyTheAppOfTheSameUser() async throws {
         await session.start()
-        let request = AdaptiveRequest(policy: .target(68), timeLimit: 7200)
+        let request = session.mac.request(.target(68), timeLimit: 7200)
         #expect(await session.send(.requestAdaptive(request), from: commandLine) == .requestQueued(id: request.id))
         #expect(await session.report.session == nil, "a request starts nothing by itself")
 
@@ -237,8 +268,9 @@ import Testing
         #expect(await pending(for: session.app) == request)
         #expect(await session.send(.requestOutcome(id: request.id), from: commandLine) == .requestOutcome(.waiting))
 
-        let second = AdaptiveRequest(policy: .target(80))
+        let second = session.mac.request(.target(80))
         #expect(await session.send(.requestAdaptive(second), from: commandLine) == .rejected(.requestPending))
+        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.requestPending))
 
         let accept = ServiceCommand.answerRequest(id: request.id, isAccepted: true)
         #expect(await session.send(accept, from: Peer(role: .app, user: 502)) == .rejected(.requestClosed))
@@ -259,8 +291,8 @@ import Testing
 
     @Test func anUnansweredRequestExpires() async throws {
         await session.start()
-        let request = AdaptiveRequest(policy: .target(70))
-        await session.send(.requestAdaptive(request), from: commandLine)
+        let request = session.mac.request(.target(70))
+        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .requestQueued(id: request.id))
         session.mac.advance(by: .seconds(11))
         #expect(await session.send(.answerRequest(id: request.id, isAccepted: true)) == .rejected(.requestClosed))
         #expect(await session.report.session == nil, "refused, so nothing may have started")

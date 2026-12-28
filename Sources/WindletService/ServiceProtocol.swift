@@ -6,7 +6,7 @@ import WindletCore
 /// There is no way to name an SMC key, a fan speed, a file or a program. A client can state a
 /// preference, prove it is still there, or give the fans back.
 public enum ServiceProtocol {
-    public static let version = 2
+    public static let version = 3
     /// Requests are a few hundred bytes. Anything much larger is not a request.
     public static let maximumRequestBytes = 8 * 1024
     public static let maximumReplyBytes = 64 * 1024
@@ -64,7 +64,8 @@ public enum ServiceCommand: Codable, Hashable, Sendable {
     /// Always available: ends any session and returns the fans to macOS. Nothing that was asked for
     /// earlier can start one afterwards.
     case release(quitting: Bool)
-    /// Command line only. Asks the running app to start a session, or to change the one it has.
+    /// Command line only. Asks the running app to start a session, or to change the one it has. Counts
+    /// once. A person who still wants it after a refusal has to ask again, and that is a new request.
     case requestAdaptive(AdaptiveRequest)
     /// App only. On a yes the service carries out the request as it was stored, and the session then
     /// belongs to the app.
@@ -101,11 +102,17 @@ public struct AdaptiveRequest: Codable, Hashable, Sendable {
     public var id: UUID
     public var policy: AdaptivePolicy
     public var timeLimit: Double?
+    /// When the person asked, on the clock that all processes of a Mac share (`SystemMonotonicClock`).
+    ///
+    /// Taken before anything could hold the request up. It puts the request in order with a return to
+    /// System and gives it an age. It gives no rights: who may ask depends on the connection alone.
+    public var madeAt: MonotonicInstant
 
-    public init(id: UUID = UUID(), policy: AdaptivePolicy, timeLimit: Double? = nil) {
+    public init(id: UUID = UUID(), policy: AdaptivePolicy, timeLimit: Double? = nil, madeAt: MonotonicInstant) {
         self.id = id
         self.policy = policy
         self.timeLimit = timeLimit
+        self.madeAt = madeAt
     }
 
     public enum Outcome: Codable, Hashable, Sendable {
@@ -113,9 +120,10 @@ public struct AdaptiveRequest: Codable, Hashable, Sendable {
         /// Carried out.
         case accepted
         case declined
+        /// The app did not answer in time.
         case expired
         /// Overtaken by events: the fans were returned, a session began or ended, the user changed,
-        /// the Mac slept, or whoever asked is gone.
+        /// the Mac slept, the app quit, or whoever asked is gone.
         case cancelled
         /// The app agreed, but the service could not do it.
         case refused(Rejection)
@@ -146,10 +154,14 @@ public enum Rejection: Error, Codable, Hashable, Sendable {
     /// The session ended, expired or belongs to someone else.
     case unknownSession
     case staleSequence
-    /// Sent before the fans were last returned on request, or before the Mac last woke up.
+    /// Sent before the fans were last returned on request, or before the Mac last woke up. For a request
+    /// from the command line: made before anything that would have cancelled it here, or before one that
+    /// has already arrived.
     case superseded
     /// The request was answered, cancelled or left waiting too long.
     case requestClosed
+    /// The request was on its way for too long.
+    case requestExpired
     case supervisionRequired
     /// The previous return to macOS is not confirmed yet.
     case handoffPending
@@ -174,6 +186,7 @@ public enum Rejection: Error, Codable, Hashable, Sendable {
         case .superseded:
             "The fans were returned to macOS, or the Mac woke up, in the meantime. Start again if you still want to."
         case .requestClosed: "That request no longer applies."
+        case .requestExpired: "The request took too long to reach the fan service, so it did not count."
         case .supervisionRequired:
             "This validation build starts Adaptive only in the app, after the operator confirms they are present."
         case .handoffPending: "The last return to macOS is not confirmed yet."

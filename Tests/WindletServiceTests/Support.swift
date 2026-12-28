@@ -65,6 +65,13 @@ extension SimulatedSession {
 }
 
 extension SimulatedMac {
+    /// What `windlet adaptive` makes of a command that someone gives now, a moment after whatever happened
+    /// last. At the very same moment the order would be unknown.
+    func request(_ policy: AdaptivePolicy, timeLimit: Double? = nil) -> AdaptiveRequest {
+        advance(by: .milliseconds(1))
+        return AdaptiveRequest(policy: policy, timeLimit: timeLimit, madeAt: clock.now())
+    }
+
     func targetWrites(fan: Int? = nil) -> [Double] {
         writes.compactMap { write in
             guard case .target(let rpm) = write.kind, fan == nil || write.fan == fan else { return nil }

@@ -157,7 +157,7 @@ import Testing
     private static func askFromCommandLine(
         _ session: SimulatedSession, _ notes: inout Notes, seed: UInt64, using random: inout SeededGenerator
     ) async {
-        let request = AdaptiveRequest(policy: .target(Double(Int.random(in: 60...85, using: &random))))
+        let request = session.mac.request(.target(Double(Int.random(in: 60...85, using: &random))))
         let commandLine = Peer(role: .commandLine, user: SimulatedMac.user)
         guard case .requestQueued = await session.send(.requestAdaptive(request), from: commandLine) else { return }
         let isVoid = Bool.random(using: &random)

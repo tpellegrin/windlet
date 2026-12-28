@@ -145,6 +145,18 @@ private final class Interceptor: SMCReadTransport {
         #expect(clock.now() > first)
     }
 
+    /// The service compares the time of a command with its own. That works only if the clock belongs to
+    /// the Mac and not to whoever happens to read it.
+    @Test func theClockIsTheSameForEveryone() {
+        let early = SystemMonotonicClock()
+        usleep(20_000)
+        let late = SystemMonotonicClock()
+        let first = early.now()
+        let second = late.now()
+        let third = early.now()
+        #expect(first <= second && second <= third)
+    }
+
     @Test func thermalStatesKeepTheirOrder() {
         #expect(SystemHost.thermalPressure(.nominal) == .nominal)
         #expect(SystemHost.thermalPressure(.fair) == .fair)

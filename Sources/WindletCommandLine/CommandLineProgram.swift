@@ -87,9 +87,13 @@ public struct CommandLineProgram: Sendable {
     }
 
     let environment: Environment
+    /// When the person gave the command, on the clock that the fan service uses as well.
+    let startedAt: MonotonicInstant
 
-    public init(environment: Environment) {
+    /// - Parameter startedAt: taken before anything that could make this program wait.
+    public init(environment: Environment, startedAt: MonotonicInstant) {
         self.environment = environment
+        self.startedAt = startedAt
     }
 
     public func run(_ arguments: [String]) async -> ExitCode {
@@ -190,18 +194,30 @@ public struct CommandLineProgram: Sendable {
 
     // MARK: - Asking for changes
 
+    /// What can overtake a request. The service does not say which of these it was.
+    private static let otherEvents = """
+        Something else came first: a return to System, another session or request, a different user, sleep, or a \
+        restart of the app or the fan service. Nothing was changed. Ask again if you still want to.
+        """
+
     /// The app owns every session. This only passes on a wish and reports what came of it.
+    ///
+    /// The wish is as old as the command. If it no longer counts, only the person can renew it, by asking
+    /// again. Nothing here does that for them.
     private func adaptive(_ policy: AdaptivePolicy, timeLimit: Double?) async -> ExitCode {
         guard let service = environment.service else { return await explainMissingControl() }
-        let request = AdaptiveRequest(policy: policy, timeLimit: timeLimit)
+        let request = AdaptiveRequest(policy: policy, timeLimit: timeLimit, madeAt: startedAt)
         do {
             switch try await service.send(.requestAdaptive(request)) {
             case .requestQueued: break
             case .rejected(.controlUnavailable(let blockers)): return refuse(blockers.map(\.text), as: .notAvailable)
+            case .rejected(.superseded): return refuse(["The request arrived too late.", Self.otherEvents], as: .notDone)
+            case .rejected(.requestExpired):
+                return refuse([Rejection.requestExpired.summary, "Ask again if you still want to."], as: .notDone)
             case .rejected(let rejection): return refuse([rejection.summary], as: .notDone)
             default: return refuse([ServiceConnectionFailure.invalidReply.summary], as: .notDone)
             }
-            // The service lets a request expire after ten seconds.
+            // The service lets a request expire ten seconds after it was made.
             for _ in 0..<60 {
                 await environment.pause(.milliseconds(250))
                 switch try await service.send(.requestOutcome(id: request.id)) {
@@ -212,18 +228,14 @@ public struct CommandLineProgram: Sendable {
                     environment.print(text + " macOS keeps the fans until the Mac stays hot for a while.")
                     return .success
                 case .requestOutcome(.declined): return refuse(["The Windlet app declined."], as: .notDone)
-                case .requestOutcome(.expired): return refuse(["The Windlet app did not answer."], as: .notDone)
+                case .requestOutcome(.expired): return refuse(["The Windlet app did not answer in time."], as: .notDone)
                 case .requestOutcome(.cancelled):
-                    return refuse(
-                        ["The request was cancelled, because something else came first: a return to System, another "
-                            + "session, a different user or sleep."],
-                        as: .notDone
-                    )
+                    return refuse(["The request was cancelled.", Self.otherEvents], as: .notDone)
                 case .requestOutcome(.refused(let rejection)): return refuse([rejection.summary], as: .notDone)
                 default: return refuse(["The request was lost."], as: .notDone)
                 }
             }
-            return refuse(["The Windlet app did not answer."], as: .notDone)
+            return refuse(["The Windlet app did not answer in time."], as: .notDone)
         } catch {
             return refuse([error.summary], as: .notDone)
         }

@@ -20,27 +20,34 @@ import Testing
     private let session = SimulatedSession()
     private let output = Output()
 
-    /// A connection on which some requests get lost.
-    private struct LossyClient: ServiceClient {
+    /// A connection on which some requests get lost and others take their time.
+    private struct SlowClient: ServiceClient {
         let client: LocalServiceClient
+        let meanwhile: @Sendable (ServiceCommand) async -> Void
         let loses: @Sendable (ServiceCommand) -> Bool
 
         func send(_ command: ServiceCommand) async throws(ServiceConnectionFailure) -> ServiceReply {
+            await meanwhile(command)
             if loses(command) { throw .timedOut }
             return try await client.send(command)
         }
     }
 
+    /// The program as someone starts it right now.
+    ///
     /// - Parameters:
     ///   - duringPause: what the rest of the world does while the program waits.
+    ///   - beforeDelivery: what happens while a request is on its way to the service.
     ///   - loses: the requests that never reach the service.
     private func program(
         hasService: Bool = true,
         user: UInt32 = SimulatedMac.user,
         duringPause: @escaping @Sendable (SimulatedSession) async -> Void = { await $0.run(for: .milliseconds(250)) },
+        beforeDelivery: @escaping @Sendable (ServiceCommand, SimulatedSession) async -> Void = { _, _ in },
         losing loses: @escaping @Sendable (ServiceCommand) -> Bool = { _ in false }
     ) async -> CommandLineProgram {
         let session = session
+        let startedAt = session.mac.clock.now()
         let service = await session.service
         let monitor = session.mac.makeService(blockers: [.developmentBuild], canWrite: false)
         await monitor.start()
@@ -51,8 +58,9 @@ import Testing
                 await monitor.tick()
                 return monitor.board.report()
             },
-            service: hasService ? LossyClient(
+            service: hasService ? SlowClient(
                 client: LocalServiceClient(service: service, peer: Peer(role: .commandLine, user: user)),
+                meanwhile: { await beforeDelivery($0, session) },
                 loses: loses
             ) : nil,
             diagnose: {
@@ -65,7 +73,7 @@ import Testing
             },
             pause: { _ in await duringPause(session) },
             uptime: { session.mac.elapsed }
-        ))
+        ), startedAt: startedAt)
     }
 
     /// What the app does with a request from the command line.
@@ -295,6 +303,45 @@ import Testing
         await session.start()
         #expect(await program { await $0.send(.release(quitting: false)) }.run(["adaptive"]) == .notDone)
         #expect(output.errorText.contains("cancelled"))
+        #expect(output.errorText.contains("a return to System"))
+        #expect(await session.report.session == nil)
+    }
+
+    /// The first message takes its time, for example until there is a connection. Before it arrives,
+    /// someone chooses System in the app. The command is the older wish, and nobody renews it but a person.
+    @Test func adaptiveDoesNotOvertakeAStop() async {
+        await session.start()
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let late = await program(duringPause: Self.acceptingApp, beforeDelivery: { command, session in
+            guard case .requestAdaptive = command else { return }
+            attempts.withLock { $0 += 1 }
+            await session.run(for: .seconds(1))
+            await session.send(.release(quitting: false))
+            await session.run(for: .seconds(1))
+        })
+        #expect(await late.run(["adaptive", "--target", "66"]) == .notDone)
+        #expect(output.text.isEmpty)
+        #expect(output.errorText.contains("arrived too late"))
+        #expect(output.errorText.contains("Ask again"))
+        #expect(attempts.withLock { $0 } == 1)
+        await session.run(for: .seconds(60))
+        #expect(await session.report.session == nil)
+        #expect(session.mac.writes.isEmpty)
+
+        // The same command once more, by a person who knows about the stop.
+        #expect(await program(duringPause: Self.acceptingApp).run(["adaptive", "--target", "66"]) == .success)
+        #expect(await session.run(for: .seconds(30)) { $0.authority == .windlet })
+        #expect(await session.report.session?.configuredTarget == 66)
+    }
+
+    @Test func adaptiveSaysWhenItTookTooLong() async {
+        await session.start()
+        let code = await program(duringPause: Self.acceptingApp, beforeDelivery: { command, session in
+            if case .requestAdaptive = command { await session.run(for: .seconds(10)) }
+        }).run(["adaptive"])
+        #expect(code == .notDone)
+        #expect(output.errorText.contains("took too long"))
         #expect(await session.report.session == nil)
     }
 

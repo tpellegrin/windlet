@@ -1,8 +1,8 @@
 /// A point on a clock that never goes backwards and keeps counting while the Mac sleeps.
 ///
 /// The core never reads a clock. Callers pass instants in, so tests control time completely.
-public struct MonotonicInstant: Hashable, Comparable, Sendable {
-    /// Time since an arbitrary origin. Only differences between instants mean anything.
+public struct MonotonicInstant: Hashable, Comparable, Codable, Sendable {
+    /// Time since an arbitrary origin. Only differences between instants of the same clock mean anything.
     public let offset: Duration
 
     public init(_ offset: Duration) {

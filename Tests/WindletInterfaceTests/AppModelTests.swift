@@ -95,6 +95,31 @@ import Testing
         #expect(rig.mac.writes.isEmpty)
     }
 
+    /// Someone presses Start, and while that is on its way, someone runs `windlet system`.
+    @Test func aStartThatAStopHasOvertakenIsNotRepeated() async {
+        let rig = Rig()
+        await rig.start()
+        rig.mac.setTemperatures(cpu: 97, gpu: 60)
+        let client = commandLine(rig)
+        var starts = 0
+        rig.wire.beforeHandling = { command in
+            guard case .begin = command else { return }
+            starts += 1
+            if starts == 1 { _ = try? await client.send(.release(quitting: false)) }
+        }
+        await rig.model.startAdaptive()
+        #expect(rig.model.session == nil)
+        #expect(rig.model.notice == Rejection.superseded.summary)
+        // The app knows the new epoch by now. Starting again is still up to the person.
+        await rig.run(for: 60)
+        #expect(starts == 1)
+        #expect(await rig.service.session == nil)
+        #expect(rig.mac.writes.isEmpty)
+        await rig.takeOver()
+        #expect(starts == 2)
+        #expect(rig.model.report.authority == .windlet)
+    }
+
     /// An answer that was overtaken by a newer one describes the past.
     @Test func lateAnswersAreIgnored() async {
         let rig = Rig()
@@ -259,7 +284,9 @@ import Testing
 
     private func request(_ rig: Rig, target: Double, timeLimit: Double?) async -> AdaptiveRequest.Outcome? {
         let client = commandLine(rig)
-        let request = AdaptiveRequest(policy: try! AdaptivePolicy(targetCelsius: target), timeLimit: timeLimit)
+        let request = AdaptiveRequest(
+            policy: try! AdaptivePolicy(targetCelsius: target), timeLimit: timeLimit, madeAt: rig.mac.clock.now()
+        )
         _ = try? await client.send(.requestAdaptive(request))
         await rig.run(for: 3)
         return await outcome(of: request, client)
@@ -287,19 +314,21 @@ import Testing
     }
 
     /// Someone types `windlet adaptive` while the app waits for the fans before it quits.
-    @Test func nothingStartsWhileTheAppQuits() async {
+    @Test func nothingStartsWhileTheAppQuits() async throws {
         let rig = Rig()
         await rig.start()
         await rig.takeOver()
         let client = commandLine(rig)
-        let request = AdaptiveRequest(policy: .standard)
+        var request: AdaptiveRequest?
         rig.wire.beforeHandling = { command in
             guard case .status = command else { return }
             rig.wire.beforeHandling = nil
-            #expect(try! await client.send(.requestAdaptive(request)) == .requestQueued(id: request.id))
+            let typed = AdaptiveRequest(policy: .standard, madeAt: rig.mac.clock.now())
+            #expect(try! await client.send(.requestAdaptive(typed)) == .requestQueued(id: typed.id))
+            request = typed
         }
         #expect(await rig.model.prepareToQuit())
-        #expect(await outcome(of: request, client) == .declined)
+        #expect(await outcome(of: try #require(request), client) == .declined)
         #expect(await rig.service.session == nil)
     }
 
@@ -329,11 +358,12 @@ import Testing
     }
 
     @Test func validationBuildsStartOnlyInTheApp() async {
-        let service = SimulatedMac().makeService(supervisedLimit: .seconds(1800))
+        let mac = SimulatedMac()
+        let service = mac.makeService(supervisedLimit: .seconds(1800))
         await service.start()
         let app = Peer(role: .app, user: SimulatedMac.user)
         await service.peerConnected(app)
-        let request = ServiceRequest(.requestAdaptive(AdaptiveRequest(policy: .standard)))
+        let request = ServiceRequest(.requestAdaptive(AdaptiveRequest(policy: .standard, madeAt: mac.clock.now())))
         let reply = await service.handle(request, from: Peer(role: .commandLine, user: SimulatedMac.user))
         #expect(reply == .rejected(.supervisionRequired))
     }

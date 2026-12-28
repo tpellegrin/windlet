@@ -18,9 +18,13 @@ import Testing
     }
 
     private func queue(_ target: Double = 70, timeLimit: Double? = nil) async -> AdaptiveRequest {
-        let request = AdaptiveRequest(policy: .target(target), timeLimit: timeLimit)
-        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .requestQueued(id: request.id))
+        let request = session.mac.request(.target(target), timeLimit: timeLimit)
+        #expect(await deliver(request) == .requestQueued(id: request.id))
         return request
+    }
+
+    private func deliver(_ request: AdaptiveRequest) async -> ServiceReply {
+        await session.send(.requestAdaptive(request), from: commandLine)
     }
 
     /// What the app reads when it asks how things are.
@@ -124,8 +128,8 @@ import Testing
 
     @Test func aStopDuringControlAlsoCancelsAWaitingChange() async throws {
         let session = try await SimulatedSession.inControl(cpu: 97)
-        let request = AdaptiveRequest(policy: .target(60))
-        await session.send(.requestAdaptive(request), from: commandLine)
+        let request = session.mac.request(.target(60))
+        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .requestQueued(id: request.id))
         await session.send(.release(quitting: false))
         #expect(await session.send(.answerRequest(id: request.id, isAccepted: true)) == .rejected(.requestClosed))
         #expect(try #require(await session.secondsUntilSystem()) <= 1)
@@ -142,9 +146,9 @@ import Testing
         }
         #expect(await accept(request) == .rejected(.requestClosed), "a second yes changes nothing")
         // The command line sends the same request once more, as if the first one had been lost.
-        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.requestClosed))
+        #expect(await deliver(request) == .rejected(.requestClosed))
         await perform(.fromTheCommandLine)
-        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.requestClosed))
+        #expect(await deliver(request) == .rejected(.requestClosed))
         #expect(await accept(request) == .rejected(.requestClosed))
         await expectNothingStarts()
     }
@@ -170,6 +174,156 @@ import Testing
         }
     }
 
+    // MARK: - Requests that were on their way
+
+    /// What settles every request made before it.
+    enum Event: CaseIterable {
+        case stopInTheApp, stopOnTheCommandLine, quit, crashOfTheApp, wake, restartOfTheService, changeOfUser
+    }
+
+    /// Takes a few seconds at most, so that no request is too old because of it.
+    private func happen(_ event: Event) async {
+        switch event {
+        case .stopInTheApp: await perform(.fromTheApp)
+        case .stopOnTheCommandLine: await perform(.fromTheCommandLine)
+        case .quit, .crashOfTheApp:
+            if event == .quit { await perform(.byQuitting) }
+            await session.crashApp()
+            await session.launchApp()
+        case .wake: await session.sleep(for: .seconds(2))
+        case .restartOfTheService: await session.restartService()
+        case .changeOfUser:
+            session.mac.setConditions { $0.activeUser = 502 }
+            await session.run(for: .seconds(2))
+            session.mac.setConditions { $0.activeUser = SimulatedMac.user }
+        }
+    }
+
+    /// Someone types `windlet adaptive`, then something else happens. Whether the service got the request
+    /// before or after that must make no difference: it was made before.
+    @Test(arguments: Event.allCases, [true, false])
+    func aRequestFromBeforeDoesNotCount(event: Event, isDeliveredInTime: Bool) async throws {
+        await startHot()
+        let request = session.mac.request(.target(66))
+        if isDeliveredInTime { #expect(await deliver(request) == .requestQueued(id: request.id)) }
+        await happen(event)
+        if !isDeliveredInTime {
+            #expect(await deliver(request) == .rejected(.superseded))
+            #expect(await deliver(request) == .rejected(.superseded), "trying again does not help")
+        }
+        #expect(await pending() == nil, "the app does not hear of it")
+        #expect(await accept(request) == .rejected(.requestClosed))
+        await expectNothingStarts("\(event)")
+        try await expectANewRequestWorks()
+    }
+
+    /// Control was on, someone asked for another target, and by the time that arrives, the session it was
+    /// meant for is over and there is a new one.
+    @Test func anOldRequestDoesNotChangeANewSession() async throws {
+        let session = try await SimulatedSession.inControl(cpu: 97)
+        let request = session.mac.request(.target(60), timeLimit: 60)
+        await session.send(.release(quitting: false))
+        #expect(try #require(await session.secondsUntilSystem()) <= 1)
+        let grant = try await session.begin(.target(84))
+        let writes = session.mac.writes.count
+        #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.superseded))
+        #expect(await session.send(.answerRequest(id: request.id, isAccepted: true)) == .rejected(.requestClosed))
+        #expect(session.mac.writes.count == writes)
+        #expect(await session.service.session?.id == grant.id)
+        #expect(await session.report.session?.configuredTarget == 84)
+        #expect(await session.report.session?.secondsRemaining == nil)
+        #expect(await session.run(for: .seconds(30)) { $0.authority == .windlet }, "the new one works as usual")
+    }
+
+    /// Two commands, and the second one is faster. If the first still counted, the older wish would win.
+    @Test(arguments: [true, false])
+    func aRequestDoesNotCountAfterANewerOne(isAccepted: Bool) async throws {
+        await session.start()
+        // With a session a yes changes it. Beginning one would settle all earlier requests anyway.
+        try await session.begin(.target(75))
+        let first = session.mac.request(.target(60))
+        let second = await queue(80)
+        #expect(await deliver(first) == .rejected(.superseded), "while the newer one waits")
+        await session.send(.answerRequest(id: second.id, isAccepted: isAccepted))
+        #expect(await deliver(first) == .rejected(.superseded), "after it was answered")
+        #expect(await pending() == nil)
+        #expect(await outcome(of: second) == (isAccepted ? .accepted : .declined))
+        #expect(await session.report.session?.configuredTarget == (isAccepted ? 80 : 75))
+    }
+
+    /// An old message comes back after another request. The service remembers only the last one, so it has
+    /// to know by other means that the older one has had its turn.
+    @Test func anOldRequestDoesNotComeBackAfterAnother() async throws {
+        await session.start()
+        try await session.begin(.target(75))
+        var requests: [AdaptiveRequest] = []
+        for target in [60.0, 80] {
+            requests.append(await queue(target))
+            await session.send(.answerRequest(id: requests.last!.id, isAccepted: true))
+            #expect(await session.report.session?.configuredTarget == target)
+        }
+        #expect(await deliver(requests[0]) == .rejected(.superseded))
+        #expect(await deliver(requests[1]) == .rejected(.requestClosed))
+        #expect(await pending() == nil)
+        #expect(await session.report.session?.configuredTarget == 80)
+    }
+
+    /// Whoever was told no has to ask again. The same message must not turn into a yes later on.
+    @Test func aRefusedRequestIsUsedUp() async throws {
+        await session.service.start()
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        let request = session.mac.request(.target(70))
+        #expect(await deliver(request) == .rejected(.appNotRunning))
+        await session.service.peerConnected(session.app)
+        #expect(await deliver(request) == .rejected(.superseded))
+        await expectNothingStarts()
+        try await expectANewRequestWorks()
+    }
+
+    /// Ten seconds from the command, no matter how much of that the request spent on its way.
+    @Test func theLifetimeBeginsWithTheCommand() async throws {
+        await startHot()
+        let late = session.mac.request(.target(70))
+        session.mac.advance(by: .seconds(10))
+        #expect(await deliver(late) == .rejected(.requestExpired))
+
+        let slow = session.mac.request(.target(70))
+        session.mac.advance(by: .seconds(9))
+        #expect(await deliver(slow) == .requestQueued(id: slow.id))
+        session.mac.advance(by: .seconds(1))
+        #expect(await accept(slow) == .rejected(.requestClosed))
+        #expect(await outcome(of: slow) == .expired)
+        await expectNothingStarts()
+        try await expectANewRequestWorks()
+    }
+
+    /// At the very same moment nobody can tell what came first, so the request does not count.
+    @Test func theSameMomentCountsAsBefore() async {
+        await startHot()
+        await perform(.fromTheApp)
+        let stop = await session.service.requestsSettledAt
+        #expect(await deliver(AdaptiveRequest(policy: .standard, madeAt: stop)) == .rejected(.superseded))
+        let next = AdaptiveRequest(policy: .standard, madeAt: stop + .nanoseconds(1))
+        #expect(await deliver(next) == .requestQueued(id: next.id))
+    }
+
+    /// Such times come from another clock, or from somewhere else entirely. They prove nothing, and they
+    /// must neither break anything nor get in the way of the next request.
+    @Test func impossibleTimesDoNotCount() async throws {
+        await startHot()
+        let now = session.mac.clock.now()
+        let highest = Duration(secondsComponent: .max, attosecondsComponent: 0)
+        for later in [now + .nanoseconds(1), now + .seconds(3600), MonotonicInstant(highest)] {
+            #expect(await deliver(AdaptiveRequest(policy: .standard, madeAt: later)) == .rejected(.malformed))
+        }
+        let lowest = Duration(secondsComponent: .min, attosecondsComponent: 0)
+        for earlier in [MonotonicInstant(.zero), .seconds(-1), MonotonicInstant(lowest)] {
+            #expect(await deliver(AdaptiveRequest(policy: .standard, madeAt: earlier)) == .rejected(.superseded))
+        }
+        await expectNothingStarts()
+        try await expectANewRequestWorks()
+    }
+
     // MARK: - People and connections
 
     /// Someone else signs in and leaves again. The request was made in another situation.
@@ -182,6 +336,19 @@ import Testing
         session.mac.setConditions { $0.activeUser = SimulatedMac.user }
         #expect(await accept(request) == .rejected(.requestClosed))
         #expect(await outcome(of: request) == .cancelled)
+        await expectNothingStarts()
+        try await expectANewRequestWorks()
+    }
+
+    /// Somebody else was at the screen when this was asked for. No cycle has noticed yet that they are gone.
+    @Test func aChangeOfUserCountsRightAway() async throws {
+        await startHot()
+        session.mac.setConditions { $0.activeUser = 502 }
+        await session.run(for: .seconds(3))
+        let request = session.mac.request(.target(70))
+        #expect(await deliver(request) == .rejected(.notActiveUser))
+        session.mac.setConditions { $0.activeUser = SimulatedMac.user }
+        #expect(await deliver(request) == .rejected(.superseded))
         await expectNothingStarts()
         try await expectANewRequestWorks()
     }
@@ -259,7 +426,7 @@ import Testing
         let session = SimulatedSession(supervisedLimit: .seconds(1800))
         await session.start()
         session.mac.setTemperatures(cpu: 97, gpu: 60)
-        let request = AdaptiveRequest(policy: .target(70))
+        let request = session.mac.request(.target(70))
         #expect(await session.send(.requestAdaptive(request), from: commandLine) == .rejected(.supervisionRequired))
         #expect(await session.send(.answerRequest(id: request.id, isAccepted: true)) == .rejected(.requestClosed))
         await session.run(for: .seconds(60))

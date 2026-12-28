@@ -164,16 +164,60 @@ import Testing
         #expect(await service.session == nil)
     }
 
+    /// The request goes out, but nobody accepts connections yet, as when launchd is still starting
+    /// something. It arrives after a stop, through the real transport and in its real form.
+    @Test func aRequestIsAsOldAsItsCommandAndNotAsItsConnection() async throws {
+        let (appListener, app) = try connect()
+        defer { appListener.invalidate() }
+        _ = try await app.send(.status)
+        let own = try TestConnection.ownRequirement()
+        let anonymous = NSXPCListener.anonymous()
+        let commandLine = try TestConnection.client(of: anonymous, serviceMustBe: own)
+        let listener = try #require(
+            ServiceListener(listener: anonymous, role: .commandLine, requirement: own, service: service)
+        )
+        defer { listener.invalidate() }
+
+        let request = AdaptiveRequest(policy: .standard, madeAt: mac.clock.now())
+        let delivery = Task { try await commandLine.send(.requestAdaptive(request)) }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(listener.activeConnections == 0, "still on its way")
+        mac.advance(by: .seconds(1))
+        guard case .status = try await app.send(.release(quitting: false)) else {
+            Issue.record("a return to System has to be accepted")
+            return
+        }
+        mac.advance(by: .seconds(1))
+        listener.activate()
+        #expect(try await delivery.value == .rejected(.superseded))
+        #expect(try await app.send(.answerRequest(id: request.id, isAccepted: true)) == .rejected(.requestClosed))
+        #expect(await service.session == nil)
+
+        // The same connection, the same moment, but a command from after the stop.
+        let next = AdaptiveRequest(policy: .standard, madeAt: mac.clock.now())
+        #expect(try await commandLine.send(.requestAdaptive(next)) == .requestQueued(id: next.id))
+        guard case .status(_, let waiting) = try await app.send(.status) else {
+            Issue.record("expected a status")
+            return
+        }
+        #expect(waiting == next, "nothing about it is lost on the way")
+        guard case .began = try await app.send(.answerRequest(id: next.id, isAccepted: true)) else {
+            Issue.record("a new request has to work")
+            return
+        }
+    }
+
     /// Right after an update, the service of the version before may still run. It refuses everything that
     /// is not in its own words, and its reports have fewer parts.
     private final class OlderService: NSObject, NSXPCListenerDelegate, ServiceEndpoint, Sendable {
         static let version = ServiceProtocol.version - 1
-        private let state = OSAllocatedUnfairLock(initialState: (releases: 0, open: 0))
+        private let state = OSAllocatedUnfairLock(initialState: (releases: 0, open: 0, requests: 0))
         private let report: StatusReport
 
         init(report: StatusReport) { self.report = report }
 
         var releases: Int { state.withLock { $0.releases } }
+        var requests: Int { state.withLock { $0.requests } }
         var openConnections: Int { state.withLock { $0.open } }
 
         func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -186,6 +230,7 @@ import Testing
         }
 
         func exchange(_ payload: Data, reply: @escaping @Sendable (Data) -> Void) {
+            state.withLock { $0.requests += 1 }
             guard let request = try? JSONDecoder().decode(ServiceRequest.self, from: payload) else { return reply(Data()) }
             guard request.protocolVersion == Self.version else {
                 let refusal = Rejection.incompatibleVersion(expected: Self.version, received: request.protocolVersion)
@@ -201,7 +246,7 @@ import Testing
         }
     }
 
-    @Test func anOlderServiceStillReturnsTheFans() async throws {
+    @Test func anOlderServiceReturnsTheFansAndDoesNothingElse() async throws {
         let older = OlderService(report: service.board.report())
         let own = try TestConnection.ownRequirement()
         let listener = NSXPCListener.anonymous()
@@ -216,6 +261,12 @@ import Testing
         )
         #expect(try await client.send(.status) == refusal)
         // Whoever stays connected keeps the old service alive, and it could never be replaced.
+        try await wait { older.openConnections == 0 }
+
+        // It would not know how old this is. Nobody puts it into the older words for it.
+        let request = AdaptiveRequest(policy: .standard, madeAt: mac.clock.now())
+        #expect(try await client.send(.requestAdaptive(request)) == refusal)
+        #expect(older.requests == 2, "asked once each time")
         try await wait { older.openConnections == 0 }
 
         guard case .status(let report, _) = try await client.send(.release(quitting: false)) else {

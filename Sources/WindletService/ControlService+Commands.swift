@@ -3,6 +3,7 @@ import WindletCore
 
 extension ControlService {
     private static let timeLimits: ClosedRange<Double> = 60...(24 * 60 * 60)
+    /// Counts from the moment a person asked, not from the moment the request arrived.
     private static let requestLifetime: Duration = .seconds(10)
 
     public func peerConnected(_ peer: Peer) {
@@ -17,10 +18,11 @@ extension ControlService {
 
     private func forget(_ peer: Peer, since event: MonotonicInstant) {
         connectedApps.remove(peer)
-        if let requester = pendingRequest?.requester {
-            // Nobody is left to want the answer, or to give it.
-            let canBeAnswered = connectedApps.contains { $0.user == requester.user }
-            if requester == peer || !canBeAnswered { cancelPendingRequest() }
+        // Nobody is left to want the answer.
+        if pendingRequest?.requester == peer { cancelPendingRequest() }
+        // Nobody is left to give it. Quitting the app settles what was asked of it, also for the next one.
+        if peer.role == .app, peer.user == conditions.activeUser, !connectedApps.contains(where: { $0.user == peer.user }) {
+            settleRequests()
         }
         if session?.owner == peer { endSession(.ownerDisconnected, since: event) }
         settle()
@@ -172,7 +174,7 @@ extension ControlService {
     private func ownedSession(_ id: UUID, peer: Peer) throws(Rejection) -> Session {
         guard peer.role == .app else { throw .notPermitted }
         guard let session, session.id == id, session.owner == peer else { throw .unknownSession }
-        guard host.conditions().activeUser == peer.user else {
+        guard activeUser() == peer.user else {
             endSession(.userSwitched)
             throw .notActiveUser
         }
@@ -195,7 +197,7 @@ extension ControlService {
     ) throws(Rejection) {
         let isInvolved = peer.user == 0
             || peer.user == session?.owner.user
-            || peer.user == host.conditions().activeUser
+            || peer.user == activeUser()
         guard isInvolved else { throw .notActiveUser }
         beginEpoch()
         // If there is nothing to return, the answer still has to describe the fans as they are now.
@@ -209,20 +211,33 @@ extension ControlService {
 
     private func queue(_ request: AdaptiveRequest, from peer: Peer) throws(Rejection) {
         try requireActiveUser(peer, role: .commandLine)
+        expirePendingRequest()
+        if let last = pendingRequest, last.request.id == request.id {
+            throw last.outcome == .waiting ? .requestPending : .requestClosed
+        }
+        if let objection = objection(to: request) { throw objection }
+        // Each request counts once, whatever the answer is, and never after a newer one.
+        if let newestRequestMadeAt, request.madeAt <= newestRequestMadeAt { throw .superseded }
+        newestRequestMadeAt = request.madeAt
         try requireControl()
         // Presence can only be confirmed in the app.
         if configuration.supervisedLimit != nil { throw .supervisionRequired }
         try Self.check(timeLimit: request.timeLimit)
         guard connectedApps.contains(where: { $0.user == peer.user }) else { throw .appNotRunning }
-        expirePendingRequest()
         guard pendingRequest?.outcome != .waiting else { throw .requestPending }
-        // Each request counts once, even if it arrives again after it was answered.
-        guard pendingRequest?.request.id != request.id else { throw .requestClosed }
-        pendingRequest = PendingRequest(
-            request: request,
-            requester: peer,
-            expiresAt: clock.now() + Self.requestLifetime
-        )
+        pendingRequest = PendingRequest(request: request, requester: peer)
+    }
+
+    /// Why a request from the command line does not count, or nil if it does. Asked when it arrives and
+    /// again when it is carried out.
+    private func objection(to request: AdaptiveRequest) -> Rejection? {
+        let now = clock.now()
+        // Nobody can have asked later than now. Such a time comes from another clock and proves nothing.
+        if request.madeAt > now { return .malformed }
+        // At the very same moment the order is unknown, so what ends things comes first.
+        if request.madeAt <= requestsSettledAt { return .superseded }
+        // Only now is it certain that this is a time one can calculate with.
+        return now.since(request.madeAt) < Self.requestLifetime ? nil : .requestExpired
     }
 
     /// Checks the stored request, carries it out and records what came of it, all in one step. The app
@@ -278,9 +293,12 @@ extension ControlService {
 
     func expirePendingRequest() {
         guard let pending = pendingRequest, pending.outcome == .waiting else { return }
-        if clock.now() >= pending.expiresAt {
+        switch objection(to: pending.request) {
+        case .requestExpired?:
             pendingRequest?.outcome = .expired
-        } else if host.conditions().activeUser != pending.requester.user {
+        case nil where activeUser() == pending.requester.user:
+            break
+        default:
             cancelPendingRequest()
         }
     }
@@ -300,6 +318,12 @@ extension ControlService {
 
     private func requireActiveUser(_ peer: Peer, role: Peer.Role) throws(Rejection) {
         guard peer.role == role else { throw .notPermitted }
-        guard host.conditions().activeUser == peer.user else { throw .notActiveUser }
+        guard activeUser() == peer.user else { throw .notActiveUser }
+    }
+
+    /// Who is at the screen right now. A change that no cycle has noticed yet counts from here on.
+    private func activeUser() -> UInt32? {
+        conditions.activeUser = host.conditions().activeUser
+        return conditions.activeUser
     }
 }

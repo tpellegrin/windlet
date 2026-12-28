@@ -13,7 +13,7 @@ Everything here was tested against a simulated Mac. **None of it has been confir
 5. If a return cannot be confirmed, that stays visible, and nothing takes over again on its own. The same goes for a stop that the service did not answer.
 6. Windlet does not compete. If something else changes a fan, Windlet lets go of both. It does not write again on its own to a fan that has been seen back after a return.
 7. Returning the fans never depends on settings, sensors, compatibility, time limits or an open session.
-8. A stop is final. Whatever was asked for before it and is still on its way no longer counts.
+8. A stop is final. Whatever was asked for before it no longer counts, however late it arrives.
 9. A session that has run out, for whatever reason, cannot be revived, and starts no further write.
 
 ## Deadlines
@@ -57,7 +57,7 @@ A single missed or odd sample does not end a session: a problem has to be seen t
 | The app crashes or is killed | The connection closes and the service returns the fans |
 | The app hangs, or its messages get lost | The session's lease runs out after 10 s |
 | A stop is not answered | The app says so and keeps asking. That the fans look fine right now does not count as proof, because the session may still be on. `windlet system` ends with exit code 5 |
-| A start is still on its way when someone chooses System | It no longer counts, and neither does a request from the command line that was waiting for the app |
+| A start is still on its way when someone chooses System | It no longer counts. Neither does a request from the command line, whether it was waiting for the app or arrives only now. The tool says so, and does not ask again by itself |
 | A time limit passes while a write is under way | Every write asks again before it begins, so no further one does. The fans are returned |
 | The second fan refuses during takeover | Both fans are returned, whether they were touched or not |
 | One fan refuses to go back | The other one is returned. Five attempts, then the fault is shown, then one attempt every 30 s for five minutes. A single look that finds the fan with macOS all the same changes nothing |
@@ -101,7 +101,7 @@ The service is worth attacking for one reason: it runs as root. It therefore off
 | Another program poses as the service | The app and the tool require the service's signature in the same way |
 | The tool claims to be the app | Each has its own Mach service with its own requirement. The role comes from where the connection arrived, not from what it says |
 | Another user on the same Mac | The user comes from the kernel. Only the person at the screen can start a session, and switching users ends it |
-| Old, repeated or foreign messages | Sessions belong to one connection. Renewals carry rising numbers. Starts and renewals also carry a number that changes with every stop, every wake and every new service, so none from before counts. A request from the command line counts once, for ten seconds. Protocol versions must match, except for returning the fans |
+| Old, repeated or foreign messages | Sessions belong to one connection. Renewals carry rising numbers. Starts and renewals also carry a number that changes with every stop, every wake and every new service, so none from before counts. A request from the command line carries the time of the command. It counts once, for ten seconds from then, and only if [nothing has settled it since](architecture.md#sessions). Protocol versions must match, except for returning the fans |
 | Damaged or hostile content | Requests are limited to 8 KB and decoded into fixed types. Every value is checked again in the service, including for non-finite numbers |
 | Flooding | At most 16 connections per role and 16 waiting requests per connection. Status is answered without the control loop |
 | Someone replaces the service's program inside the app | The launchd job names the team and identifier the program must have. Older macOS versions may not enforce this, and it has yet to be tried with a signed build |
