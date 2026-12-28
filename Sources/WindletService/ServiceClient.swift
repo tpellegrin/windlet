@@ -5,7 +5,7 @@ public protocol ServiceClient: Sendable {
     func send(_ command: ServiceCommand) async throws(ServiceConnectionFailure) -> ServiceReply
 }
 
-/// Why no answer came back. A refusal by the service is a `ServiceReply.rejected` instead.
+/// Why there is no useful answer. A command that was refused is a `ServiceReply.rejected` instead.
 public enum ServiceConnectionFailure: Error, Hashable, Sendable {
     /// Not installed, not approved, not running or gone.
     case unreachable
@@ -13,6 +13,8 @@ public enum ServiceConnectionFailure: Error, Hashable, Sendable {
     /// Something answered, but it is not signed as Windlet's fan service.
     case wrongIdentity
     case invalidReply
+    /// It would not even say how things are, for example because it is of another version.
+    case refused(Rejection)
 
     public var summary: String {
         switch self {
@@ -20,6 +22,7 @@ public enum ServiceConnectionFailure: Error, Hashable, Sendable {
         case .timedOut: "The fan service did not answer in time."
         case .wrongIdentity: "The fan service has the wrong code signature and was not trusted."
         case .invalidReply: "The fan service sent an answer Windlet does not understand."
+        case .refused(let rejection): rejection.summary
         }
     }
 }

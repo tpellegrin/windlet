@@ -67,10 +67,12 @@ import Testing
         rig.wire.failure = .timedOut
         await rig.model.returnToSystem()
         #expect(rig.model.session == nil)
-        #expect(rig.model.notice?.contains("within ten seconds") == true)
+        #expect(rig.model.presentation.title == "Stop not confirmed")
+        #expect(rig.model.presentation.text.contains("within ten seconds"))
         #expect(rig.model.canReturn, "the button stays while nobody knows")
         await rig.run(for: 12)
         #expect(rig.macOSHasFans)
+        #expect(rig.model.presentation.title == "Stop not confirmed", "nobody has said so yet")
         rig.wire.failure = nil
         await rig.run(for: 1)
         #expect(rig.model.presentation.title == "System")
@@ -110,7 +112,111 @@ import Testing
         #expect(rig.model.report.authority == .returning, "not the report from before the release")
     }
 
+    // MARK: - A stop without an answer
+
+    /// Adaptive waits for heat, so macOS has the fans. Then the request to end it gets lost.
+    private func lostStop() async -> Rig {
+        let rig = Rig(.signed)
+        await rig.start()
+        rig.mac.setTemperatures(cpu: 60, gpu: 50)
+        await rig.model.startAdaptive()
+        await rig.run(for: 4)
+        rig.wire.failure = .timedOut
+        await rig.model.returnToSystem()
+        return rig
+    }
+
+    /// The fans look perfectly fine here. That says nothing about the session.
+    @Test func fansInSystemDoNotProveThatAdaptiveEnded() async {
+        let rig = await lostStop()
+        await rig.run(for: 4)
+        #expect(await rig.service.session != nil, "the dangerous state: nobody ended it")
+        #expect(rig.model.report.authority == .macOS)
+
+        #expect(rig.model.presentation.title == "Stop not confirmed")
+        #expect(rig.model.presentation.text.contains("Right now: macOS controls the fans."))
+        #expect(rig.model.presentation.tone == .fault)
+        #expect(rig.model.presentation.returnTitle == "Try Again")
+        #expect(rig.model.presentation.action == nil)
+        #expect(rig.model.canReturn)
+        await rig.model.startAdaptive()
+        #expect(rig.model.session == nil, "nothing new before the old one is over")
+    }
+
+    @Test func theAppRepeatsALostStopByItself() async {
+        let rig = await lostStop()
+        rig.wire.failure = nil
+        #expect(await rig.service.session != nil)
+        await rig.model.refresh()
+        #expect(await rig.service.session == nil)
+        #expect(rig.model.presentation.title == "System")
+        #expect(!rig.model.canReturn)
+    }
+
+    @Test func quittingAfterALostStopIsNotConfirmed() async {
+        let rig = await lostStop()
+        #expect(await rig.service.session != nil)
+        #expect(await !rig.model.prepareToQuit())
+        #expect(rig.model.presentation.title == "Stop not confirmed")
+    }
+
+    @Test func quittingKeepsAskingForAWhile() async {
+        let rig = await lostStop()
+        var attempts = 0
+        rig.wire.beforeHandling = { command in
+            guard case .release = command else { return }
+            attempts += 1
+            if attempts == 4 { rig.wire.failure = nil }
+        }
+        #expect(await rig.model.prepareToQuit())
+        #expect(attempts == 4)
+        #expect(await rig.service.session == nil)
+    }
+
+    @Test func theServiceStaysAfterALostStop() async {
+        let rig = await lostStop()
+        #expect(await rig.service.session != nil)
+        await rig.model.removeService()
+        #expect(rig.setup.calls.isEmpty)
+        #expect(rig.model.notice?.contains("Login Items") == true, "and there is a way out")
+    }
+
+    // MARK: - Sleep
+
+    /// A hot Mac wakes up and the app does not. Only its first new sign of life brings Adaptive back.
+    @Test func afterSleepTheAppHasToReportBack() async {
+        let rig = Rig()
+        await rig.start()
+        await rig.takeOver()
+        let session = rig.model.session?.id
+        await rig.sleep(for: 3600)
+        #expect(rig.macOSHasFans)
+        let writes = rig.mac.writes.count
+        rig.mac.setTemperatures(cpu: 97, gpu: 60)
+        await rig.runWithoutApp(for: 8)
+        #expect(rig.mac.writes.count == writes)
+
+        await rig.model.refresh()
+        #expect(rig.model.session?.id == session, "the session goes on")
+        #expect(await rig.run(for: 10) { $0.report.authority == .windlet })
+    }
+
     // MARK: - Losing the service
+
+    /// Right after an update the service of the version before may still be running.
+    @Test func aServiceOfAnotherVersionIsExplained() async {
+        let rig = Rig(.signed)
+        await rig.start()
+        rig.wire.refusal = .incompatibleVersion(expected: 1, received: 2)
+        await rig.run(for: 2)
+        #expect(rig.model.report.source == .directReadOnly)
+        #expect(rig.model.presentation.title == "System")
+        #expect(rig.model.presentation.text.contains("do not match"))
+        #expect(rig.model.presentation.action == nil)
+        rig.wire.refusal = nil
+        await rig.run(for: 2)
+        #expect(rig.model.presentation.action == .startAdaptive)
+    }
 
     @Test func aLostServiceIsNotMistakenForSystem() async {
         let rig = Rig(.signed)
@@ -140,17 +246,61 @@ import Testing
 
     // MARK: - Requests from the command line
 
-    private func request(_ rig: Rig, target: Double, timeLimit: Double?) async -> AdaptiveRequest.Outcome? {
-        let commandLine = LocalServiceClient(
-            service: rig.service, peer: Peer(role: .commandLine, user: SimulatedMac.user)
-        )
-        let request = AdaptiveRequest(policy: try! AdaptivePolicy(targetCelsius: target), timeLimit: timeLimit)
-        _ = try? await commandLine.send(.requestAdaptive(request))
-        await rig.run(for: 3)
-        guard case .requestOutcome(let outcome)? = try? await commandLine.send(.requestOutcome(id: request.id)) else {
+    private func commandLine(_ rig: Rig) -> LocalServiceClient {
+        LocalServiceClient(service: rig.service, peer: Peer(role: .commandLine, user: SimulatedMac.user))
+    }
+
+    private func outcome(of request: AdaptiveRequest, _ client: LocalServiceClient) async -> AdaptiveRequest.Outcome? {
+        guard case .requestOutcome(let outcome)? = try? await client.send(.requestOutcome(id: request.id)) else {
             return nil
         }
         return outcome
+    }
+
+    private func request(_ rig: Rig, target: Double, timeLimit: Double?) async -> AdaptiveRequest.Outcome? {
+        let client = commandLine(rig)
+        let request = AdaptiveRequest(policy: try! AdaptivePolicy(targetCelsius: target), timeLimit: timeLimit)
+        _ = try? await client.send(.requestAdaptive(request))
+        await rig.run(for: 3)
+        return await outcome(of: request, client)
+    }
+
+    /// The app says yes, and the person says stop. Whichever reaches the service first, stop wins.
+    @Test(arguments: [true, false])
+    func aStopWinsAgainstAYes(stopArrivesFirst: Bool) async {
+        let rig = Rig()
+        await rig.start()
+        rig.mac.setTemperatures(cpu: 97, gpu: 60)
+        let stop: @MainActor (ServiceCommand) async -> Void = { command in
+            guard case .answerRequest = command else { return }
+            rig.wire.beforeHandling = nil
+            rig.wire.beforeDelivery = nil
+            await rig.model.returnToSystem()
+        }
+        if stopArrivesFirst { rig.wire.beforeHandling = stop } else { rig.wire.beforeDelivery = stop }
+        let outcome = await request(rig, target: 66, timeLimit: nil)
+        #expect(outcome == (stopArrivesFirst ? .cancelled : .accepted), "the yes was on its way")
+        await rig.run(for: 60)
+        #expect(rig.model.session == nil)
+        #expect(await rig.service.session == nil)
+        #expect(rig.mac.writes.isEmpty)
+    }
+
+    /// Someone types `windlet adaptive` while the app waits for the fans before it quits.
+    @Test func nothingStartsWhileTheAppQuits() async {
+        let rig = Rig()
+        await rig.start()
+        await rig.takeOver()
+        let client = commandLine(rig)
+        let request = AdaptiveRequest(policy: .standard)
+        rig.wire.beforeHandling = { command in
+            guard case .status = command else { return }
+            rig.wire.beforeHandling = nil
+            #expect(try! await client.send(.requestAdaptive(request)) == .requestQueued(id: request.id))
+        }
+        #expect(await rig.model.prepareToQuit())
+        #expect(await outcome(of: request, client) == .declined)
+        #expect(await rig.service.session == nil)
     }
 
     @Test func commandLineSessionsBelongToTheAppAndSaySo() async {
@@ -229,6 +379,22 @@ import Testing
     @Test func quittingWithoutASessionIsImmediate() async {
         let rig = Rig(.monitoringOnly)
         await rig.start()
+        let before = rig.mac.elapsed
+        #expect(await rig.model.prepareToQuit())
+        #expect((rig.mac.elapsed - before).inSeconds < 0.1)
+    }
+
+    /// The service may be missing, not allowed yet or silent. Someone who only looked at the readings
+    /// can quit at once.
+    @Test(arguments: [ServiceSetupState.notRegistered, .awaitingApproval, .enabled])
+    func onlyWatchingNeedsNoService(setup: ServiceSetupState) async {
+        let rig = Rig(.signed)
+        rig.setup.state = setup
+        rig.wire.failure = .unreachable
+        await rig.start()
+        await rig.run(for: 5)
+        #expect(rig.model.presentation.title.isEmpty == false)
+        #expect(rig.model.report.hottest != nil)
         let before = rig.mac.elapsed
         #expect(await rig.model.prepareToQuit())
         #expect((rig.mac.elapsed - before).inSeconds < 0.1)

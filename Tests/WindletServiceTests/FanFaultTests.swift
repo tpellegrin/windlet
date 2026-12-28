@@ -30,7 +30,7 @@ import Testing
             Issue.record("expected the discarded target to be the reason")
             return
         }
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     /// Scenario: the target reads back correctly but the fan stands still.
@@ -79,7 +79,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.refusesControlOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease != nil && $0.authority == .macOS })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(session.mac.targetWrites().isEmpty, "no target is written until both fans are taken")
         #expect(await session.takeoverCount == 0, "a partial takeover is never reported as one")
         #expect(await session.report.phase == .system)
@@ -90,7 +90,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.ignoresControlOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease?.isConfirmed == true })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(session.mac.targetWrites(fan: 1).isEmpty, "a target sent in automatic mode would be overwritten")
         #expect(await session.releaseReasons == [.fan(FanID(1), .modeNotAccepted)])
     }
@@ -99,7 +99,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.refusesTargetOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease?.isConfirmed == true })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     /// Scenario: one release fails. The other fan must still be returned, and nothing may claim success.
@@ -119,7 +119,7 @@ import Testing
         #expect(await !session.timeline.contains { $0.report.authority == .macOS && $0.at.inSeconds > 30 })
 
         // No new session until this is resolved, and only so many attempts.
-        guard case .rejected(.handoffPending) = await session.send(.begin(BeginSession(policy: .standard))) else {
+        guard case .rejected(.handoffPending) = await session.send(.begin(BeginSession(policy: .standard, epoch: await session.epoch))) else {
             Issue.record("a new session must wait for the confirmed return")
             return
         }

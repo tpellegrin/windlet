@@ -43,14 +43,17 @@ The app and the tool contain the same `ControlService` without a writer. That is
 
 Every 2 seconds, or every 0.5 seconds while something needs confirming, the service
 
-1. reads all required sensors and both fans,
-2. assesses the sample: complete, on time, credible, still moving?
-3. compares each fan it holds with what that fan was told, separately for mode, target and measured speed,
-4. asks the engine for a decision,
-5. carries it out, if it is less than 2 seconds old and the session is still valid at that moment,
-6. publishes a report for the app and the tool.
+1. ends a session that has run out, and takes the next step of a return that is under way,
+2. reads all required sensors and both fans,
+3. assesses the sample: complete, on time, credible, still moving?
+4. compares each fan it holds with what that fan was told, separately for mode, target and measured speed,
+5. asks the engine for a decision,
+6. carries it out. Right before every single write it checks once more that the session is still valid and the decision less than 2 seconds old,
+7. publishes a report for the app and the tool: readings, how many of the required sensors gave one, who has the fans, and when and why that last changed.
 
 The order of the checks inside the engine is the safety policy. Lost trust returns the fans. Danger sends them to maximum. Uncertainty keeps them where they are. Only then does the target temperature matter.
+
+A command, a lost connection or the news of sleep acts at once and does not wait for the next cycle. If something is due sooner because of it, `ServiceLoop` ends its pause early. Nothing else does that, so an idle service keeps its pace however often it is asked. A reading that is under way makes room for a command after the current hardware call, and a return never waits for sensors.
 
 ## The controller
 
@@ -62,10 +65,11 @@ A bounded proportional-integral controller works in *demand* from 0 to 1, which 
 | Fastest rise and fall | About 125 and 63 RPM per second |
 | Smallest change worth a write | 50 RPM, or 300 RPM against the previous direction |
 | Speed is kept after a rise | 20 s |
-| Takes over | 3 °C above target for 20 s, or 4 s when very hot |
+| Takes over | 3 °C above target for 20 s without a break, or 4 s when very hot |
 | Returns the fans | 4 °C below target for 60 s at minimum speed, or 5 min at minimum speed |
 | Repeated takeovers within 10 min | Each doubles the time before the next return, up to eight times |
-| Maximum cooling, no ramp | 15 °C above target or 95 °C, whichever is lower, or serious thermal pressure |
+| Quiet | Rises half as fast, up to 60 % of each fan's range, or up to what macOS already used if that was more |
+| Maximum cooling, no ramp | 15 °C above target or 95 °C, whichever is lower, or serious thermal pressure. Quiet does not limit it |
 
 Taking over starts from the cooling macOS already provides, so it never slows a fan down. The integral stops growing while the output is limited. After a pause of more than 10 seconds the fans go back to macOS and the controller starts from scratch.
 
@@ -76,15 +80,25 @@ macfan also tuned its own gain while running. Compared on the same simulated loa
 - The app owns the session. It renews a 10-second lease every one to two seconds. If it quits, crashes or hangs, the service returns the fans.
 - Everything in the app runs on its main thread on purpose. If the interface hangs, so do the renewals.
 - There is one session at a time. A second app, for example of another user, is refused.
-- The tool cannot own a session. `windlet adaptive` leaves a request, which the app of the same user picks up. `windlet system` works directly and without the app.
+- The tool cannot own a session. `windlet adaptive` leaves a request with the service, and the app of the same user says yes or no to it. The service then checks the request again, carries it out and records what came of it, all in one step. `windlet system` works directly and without the app.
 - Only the person at the screen can start a session. Switching users ends it.
-- Every renewal carries a rising number. Late, repeated and foreign ones are refused, and an expired session cannot be revived.
+- Every stop, every wake and every new service begins an *epoch*, a random number that reports to the app contain. Starts and renewals have to name the current one. That is what makes a stop final: whatever was sent before it comes too late.
+- After a wake the session is still there, but macOS keeps the fans until the app has renewed it with the new epoch.
+- macOS tells the service when the Mac stops being fully awake and when it is again. Work in the background in between is not announced, and neither is the sleep after it. A service that is started in between therefore counts the Mac as asleep until the full wake. [validation.md](validation.md#sleep) says how this is known.
+- Every renewal carries a rising number. Late, repeated and foreign ones are refused.
+- `Session.expiry(at:)` is the only rule about time. It is asked at each deadline, for each message and before each write. An expired session cannot be revived.
 
 ## Returning the fans
 
-A return is a small state machine of its own. It writes to every fan that has not come back, reads them all, and is done only when two looks at least half a second apart find every fan in automatic mode. If that fails after five attempts, the report says so, no new session can start, and slower attempts continue for about five minutes.
+A return is a small state machine of its own. It writes to every fan that has not come back, reads them all, and is done only when two looks at least half a second apart find that macOS has every fan. Fans report that as mode 0 or, at rest, as mode 3; `FanMode.belongsToMacOS` is the one place that decides it, and [validation.md](validation.md#fan-modes) says how much is known about these values. If the return fails after five attempts, the report says so, no new session can start, and slower attempts continue for about five minutes.
 
-Before the first write of a session, the service saves a record that it has the fans. A service that starts and finds such a record from the same boot returns the fans before it accepts any connection.
+"The fans are with macOS" and "Adaptive is over" are two statements. The app and the tool say the second one only after the service has answered the stop.
+
+Before the first write of a session, the service saves a record that it has the fans. A service that starts and finds such a record begins with the return before it accepts any connection. It looks first and writes only to fans that are not back yet. If it cannot write or read, the record stays, and so does the fault in every report. A record is ignored only if it certainly comes from before the last restart of the Mac.
+
+## When the service runs
+
+launchd starts the service when the Mac starts, when the app or the tool connects, and after a crash. It ends by itself half a minute after the last client has gone, but never with a session or with fans that still have to be returned. After an update it does so even while an app is connected, so that the next connection reaches the new program. That is why nobody has to restart anything after replacing the app.
 
 ## Concurrency
 
@@ -98,7 +112,7 @@ macfan's daemon was written in Rust. Windlet uses Swift for everything, for thes
 
 - The service has to use SMAppService, NSXPCConnection and code-signing requirements, which are native here and would need a bridge elsewhere.
 - App, tool, service and simulation share one implementation of the reports, the protocol and the controller.
-- A loop that runs every two seconds does not need a second runtime. The packaged app with all three programs is under 4 MB.
+- A loop that runs every two seconds does not need a second runtime. The packaged app with all three programs takes about 4 MB.
 
 It has costs, too:
 

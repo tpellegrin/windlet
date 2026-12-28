@@ -109,7 +109,7 @@ public enum DecisionReason: Hashable, Sendable {
     case onBattery
     case criticalPressure
     case otherController
-    case uncertainFanMode
+    case uncertainFanMode(FanID, UInt64)
     case incompleteTelemetry(TelemetryProblem)
 
     // Windlet has the fans.
@@ -158,8 +158,8 @@ public enum DecisionReason: Hashable, Sendable {
             "Thermal pressure is critical. Adaptive waits until it eases."
         case .otherController:
             "Windlet does not compete with other fan control apps."
-        case .uncertainFanMode:
-            "A fan reports a mode Windlet does not recognize."
+        case .uncertainFanMode(let id, let value):
+            "\(id) reports mode \(value), which Windlet does not know."
         case .incompleteTelemetry(let problem):
             "\(problem.summary) Adaptive waits."
         case .takingOver:

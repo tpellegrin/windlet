@@ -34,8 +34,8 @@ public struct AdaptivePolicy: Hashable, Sendable {
 
 public enum ResponseStyle: String, Codable, Sendable, CaseIterable {
     case balanced
-    /// Ramps more slowly and stays below 60 % of the range in ordinary operation.
-    /// Protective cooling ignores this limit.
+    /// Speeds up half as fast and normally uses at most 60 % of each fan's range, or as much as macOS
+    /// used when Windlet took over, whichever is more. Maximum cooling ignores this limit.
     case quiet
 }
 

@@ -11,7 +11,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
     /// The same content for when the menu bar item is out of reach.
     private lazy var window = makeWindow()
     private var updates: AnyCancellable?
-    private var shown: (label: MenuBarLabel, presentation: Presentation)?
+    private var shown: (label: MenuBarLabel, title: String)?
 
     init(shell: AppShell) {
         self.shell = shell
@@ -99,8 +99,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             showsTemperature: model.settings.showsTemperatureInMenuBar
         )
         let previous = shown
-        guard previous?.label != label || previous?.presentation != presentation else { return }
-        shown = (label, presentation)
+        guard previous?.label != label || previous?.title != presentation.title else { return }
+        shown = (label, presentation.title)
 
         if let button = item.button {
             let image = NSImage(systemSymbolName: label.symbol, accessibilityDescription: nil)
@@ -110,7 +110,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             button.toolTip = label.spokenText
             button.setAccessibilityLabel(label.spokenText)
         }
-        if let previous, previous.presentation.title != presentation.title {
+        if let previous, previous.title != presentation.title {
             announce(presentation)
             // The one situation that needs a person. Do not leave it to a small symbol.
             if presentation.tone == .fault { Task { await show() } }
@@ -141,7 +141,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(withTitle: shell.model.presentation.title, action: nil, keyEquivalent: "").isEnabled = false
-        let giveBack = menu.addItem(withTitle: "Return to System", action: #selector(returnToSystem), keyEquivalent: "")
+        let giveBack = menu.addItem(
+            withTitle: shell.model.presentation.returnTitle, action: #selector(returnToSystem), keyEquivalent: ""
+        )
         giveBack.target = self
         giveBack.isEnabled = shell.model.canReturn
         menu.addItem(.separator())

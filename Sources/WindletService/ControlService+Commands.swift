@@ -10,11 +10,20 @@ extension ControlService {
     }
 
     /// The owner vanished. Do not wait for its lease to run out.
-    public func peerDisconnected(_ peer: Peer) {
+    public nonisolated func peerDisconnected(_ peer: Peer) async {
+        let noticedAt = clock.now()
+        await promptly { $0.forget(peer, since: noticedAt) }
+    }
+
+    private func forget(_ peer: Peer, since event: MonotonicInstant) {
         connectedApps.remove(peer)
-        guard let session, session.owner == peer else { return }
-        endSession(.ownerDisconnected)
-        publish()
+        if let requester = pendingRequest?.requester {
+            // Nobody is left to want the answer, or to give it.
+            let canBeAnswered = connectedApps.contains { $0.user == requester.user }
+            if requester == peer || !canBeAnswered { cancelPendingRequest() }
+        }
+        if session?.owner == peer { endSession(.ownerDisconnected, since: event) }
+        settle()
     }
 
     /// Decodes, validates and carries out one request.
@@ -22,9 +31,10 @@ extension ControlService {
     /// Everything is checked again here, whatever the client may already have checked. `peer`
     /// describes the connection the request arrived on and does not come from the request.
     public nonisolated func handle(_ payload: Data, from peer: Peer) async -> ServiceReply {
+        let arrivedAt = clock.now()
         do {
             let request = try ServiceProtocol.decodeRequest(payload)
-            return await handle(request, from: peer)
+            return await promptly { $0.handle(request, from: peer, arrivedAt: arrivedAt) }
         } catch {
             return .rejected(error)
         }
@@ -38,37 +48,41 @@ extension ControlService {
     }
 
     public func handle(_ request: ServiceRequest, from peer: Peer) -> ServiceReply {
-        guard request.protocolVersion == ServiceProtocol.version else {
+        handle(request, from: peer, arrivedAt: clock.now())
+    }
+
+    private func handle(_ request: ServiceRequest, from peer: Peer, arrivedAt: MonotonicInstant) -> ServiceReply {
+        guard request.protocolVersion == ServiceProtocol.version || request.isRelease else {
             return .rejected(.incompatibleVersion(expected: ServiceProtocol.version, received: request.protocolVersion))
         }
+        // A refusal can still have ended an expired session.
+        defer { settle() }
         do {
-            let reply = try carryOut(request.command, from: peer)
-            publish()
-            return reply
+            return try carryOut(request.command, from: peer, arrivedAt: arrivedAt)
         } catch {
-            // A refusal can still have ended an expired session.
-            publish()
             return .rejected(error)
         }
     }
 
-    private func carryOut(_ command: ServiceCommand, from peer: Peer) throws(Rejection) -> ServiceReply {
+    private func carryOut(
+        _ command: ServiceCommand, from peer: Peer, arrivedAt: MonotonicInstant
+    ) throws(Rejection) -> ServiceReply {
         switch command {
         case .status:
             break
         case .begin(let request):
             return try begin(request, from: peer)
-        case .renew(let id, let sequence):
-            try renew(id, sequence: sequence, from: peer)
+        case .renew(let id, let sequence, let epoch):
+            try renew(id, sequence: sequence, epoch: epoch, from: peer)
         case .update(let id, let policy, let timeLimit):
             try update(id, policy: policy, timeLimit: timeLimit, from: peer)
         case .release(let isQuitting):
-            try giveBack(isQuitting ? .ownerQuit : .requested, from: peer)
+            try giveBack(isQuitting ? .ownerQuit : .requested, from: peer, arrivedAt: arrivedAt)
         case .requestAdaptive(let request):
             try queue(request, from: peer)
             return .requestQueued(id: request.id)
         case .answerRequest(let id, let isAccepted):
-            try answer(id, isAccepted: isAccepted, from: peer)
+            return try answer(id, isAccepted: isAccepted, from: peer)
         case .requestOutcome(let id):
             return .requestOutcome(try outcome(of: id, from: peer))
         }
@@ -80,37 +94,48 @@ extension ControlService {
 
     private func begin(_ request: BeginSession, from peer: Peer) throws(Rejection) -> ServiceReply {
         try requireActiveUser(peer, role: .app)
-        let blockers = blockers()
-        guard writer != nil, blockers.isEmpty, !isStopping else {
-            throw .controlUnavailable(blockers.map(StatusReport.Message.init))
-        }
+        try requireControl()
         guard isHandedOver else { throw .handoffPending }
         guard session == nil else { throw .sessionExists }
         if configuration.supervisedLimit != nil, !request.isSupervised { throw .supervisionRequired }
+        // Whoever sent this had not yet heard of the last return to System, so it is the older wish.
+        guard request.epoch == epoch else { throw .superseded }
+        return try startSession(
+            request.policy, timeLimit: request.timeLimit, owner: peer,
+            because: StatusReport.Message(code: "started", text: "Someone started it in the app.")
+        )
+    }
 
+    private func startSession(
+        _ policy: AdaptivePolicy, timeLimit: Double?, owner: Peer, because cause: StatusReport.Message
+    ) throws(Rejection) -> ServiceReply {
         let now = clock.now()
         let session = Session(
             id: UUID(),
-            owner: peer,
+            owner: owner,
             startedAt: now,
-            policy: request.policy,
-            endsAt: try end(after: request.timeLimit, startedAt: now),
+            policy: policy,
+            endsAt: try end(after: timeLimit, startedAt: now),
             leaseEndsAt: now + configuration.lease
         )
         self.session = session
         engine.reset()
         lastRelease = nil
         lastDecision = nil
-        log(.sessionBegan(target: request.policy.targetCelsius))
+        log(.sessionBegan(target: policy.targetCelsius))
+        note(.armed, cause)
         publish()
         return .began(SessionGrant(id: session.id, leaseSeconds: configuration.lease.inSeconds), board.report())
     }
 
-    private func renew(_ id: UUID, sequence: UInt64, from peer: Peer) throws(Rejection) {
+    private func renew(_ id: UUID, sequence: UInt64, epoch: UInt64?, from peer: Peer) throws(Rejection) {
         let current = try ownedSession(id, peer: peer)
         guard sequence > current.lastSequence else { throw .staleSequence }
+        // Sent before the Mac went to sleep. It says nothing about whether the app works now.
+        guard epoch == self.epoch else { throw .superseded }
         session?.lastSequence = sequence
         session?.leaseEndsAt = clock.now() + configuration.lease
+        session?.isOwnerPresent = true
     }
 
     private func update(
@@ -151,9 +176,12 @@ extension ControlService {
             endSession(.userSwitched)
             throw .notActiveUser
         }
-        // A renewal that arrives after the lease ended cannot bring it back.
-        guard clock.now() < session.leaseEndsAt else {
-            endSession(.leaseExpired)
+        // Nothing that arrives after the end can bring a session back.
+        if let expiry = session.expiry(at: clock.now()) {
+            // Between sleep and the news of waking up, nobody can say how long the app really kept
+            // silent. `wake()` settles that.
+            if isAsleep, expiry.reason == .leaseExpired { throw .superseded }
+            endSession(expiry.reason, since: expiry.since)
             throw .unknownSession
         }
         return session
@@ -162,57 +190,111 @@ extension ControlService {
     // MARK: - Returning to System, for everyone involved
 
     /// Depends on nothing but who is asking: not on settings, sensors, compatibility or a session.
-    private func giveBack(_ reason: ReleaseReason, from peer: Peer) throws(Rejection) {
+    private func giveBack(
+        _ reason: ReleaseReason, from peer: Peer, arrivedAt: MonotonicInstant
+    ) throws(Rejection) {
         let isInvolved = peer.user == 0
             || peer.user == session?.owner.user
             || peer.user == host.conditions().activeUser
         guard isInvolved else { throw .notActiveUser }
-        endSession(reason)
-        retryHandoff()
+        beginEpoch()
+        // If there is nothing to return, the answer still has to describe the fans as they are now.
+        if isHandedOver { readTelemetry() }
+        endSession(reason, since: arrivedAt)
+        retryHandoff(since: arrivedAt)
     }
 
     // MARK: - Requests from the command line to the app
 
     private func queue(_ request: AdaptiveRequest, from peer: Peer) throws(Rejection) {
         try requireActiveUser(peer, role: .commandLine)
-        let blockers = blockers()
-        guard writer != nil, blockers.isEmpty else {
-            throw .controlUnavailable(blockers.map(StatusReport.Message.init))
-        }
+        try requireControl()
         // Presence can only be confirmed in the app.
         if configuration.supervisedLimit != nil { throw .supervisionRequired }
         try Self.check(timeLimit: request.timeLimit)
         guard connectedApps.contains(where: { $0.user == peer.user }) else { throw .appNotRunning }
         expirePendingRequest()
         guard pendingRequest?.outcome != .waiting else { throw .requestPending }
+        // Each request counts once, even if it arrives again after it was answered.
+        guard pendingRequest?.request.id != request.id else { throw .requestClosed }
         pendingRequest = PendingRequest(
             request: request,
-            user: peer.user,
+            requester: peer,
             expiresAt: clock.now() + Self.requestLifetime
         )
     }
 
-    private func answer(_ id: UUID, isAccepted: Bool, from peer: Peer) throws(Rejection) {
-        try requireActiveUser(peer, role: .app)
+    /// Checks the stored request, carries it out and records what came of it, all in one step. The app
+    /// only says yes or no, so a late yes cannot start anything the service no longer knows about.
+    private func answer(_ id: UUID, isAccepted: Bool, from peer: Peer) throws(Rejection) -> ServiceReply {
+        guard peer.role == .app else { throw .notPermitted }
         expirePendingRequest()
-        guard let pending = pendingRequest, pending.request.id == id, pending.user == peer.user,
+        guard var pending = pendingRequest, pending.request.id == id, pending.requester.user == peer.user,
               pending.outcome == .waiting
-        else { throw .unknownSession }
-        pendingRequest?.outcome = isAccepted ? .accepted : .declined
+        else { throw .requestClosed }
+        // Carrying it out may begin a session, which cancels the request. What happened to it is decided here.
+        defer { pendingRequest = pending }
+        guard isAccepted else {
+            pending.outcome = .declined
+            return board.reply(to: peer)
+        }
+        do {
+            let reply = try carryOut(pending.request, for: peer)
+            pending.outcome = .accepted
+            return reply
+        } catch {
+            pending.outcome = .refused(error)
+            throw error
+        }
+    }
+
+    private func carryOut(_ request: AdaptiveRequest, for peer: Peer) throws(Rejection) -> ServiceReply {
+        try requireActiveUser(peer, role: .app)
+        if configuration.supervisedLimit != nil { throw .supervisionRequired }
+        if let session {
+            guard session.owner == peer else { throw .sessionExists }
+            let limit = request.timeLimit.map(TimeLimitChange.set) ?? .remove
+            try update(session.id, policy: request.policy, timeLimit: limit, from: peer)
+            publish()
+            return board.reply(to: peer)
+        }
+        try requireControl()
+        guard isHandedOver else { throw .handoffPending }
+        return try startSession(
+            request.policy, timeLimit: request.timeLimit, owner: peer,
+            because: StatusReport.Message(code: "started", text: "Someone started it from the command line.")
+        )
     }
 
     private func outcome(of id: UUID, from peer: Peer) throws(Rejection) -> AdaptiveRequest.Outcome {
         guard peer.role == .commandLine else { throw .notPermitted }
         expirePendingRequest()
-        guard let pending = pendingRequest, pending.request.id == id, pending.user == peer.user else {
-            throw .unknownSession
+        guard let pending = pendingRequest, pending.request.id == id, pending.requester.user == peer.user else {
+            throw .requestClosed
         }
         return pending.outcome
     }
 
     func expirePendingRequest() {
-        guard let pending = pendingRequest, pending.outcome == .waiting, clock.now() >= pending.expiresAt else { return }
-        pendingRequest?.outcome = .expired
+        guard let pending = pendingRequest, pending.outcome == .waiting else { return }
+        if clock.now() >= pending.expiresAt {
+            pendingRequest?.outcome = .expired
+        } else if host.conditions().activeUser != pending.requester.user {
+            cancelPendingRequest()
+        }
+    }
+
+    func cancelPendingRequest() {
+        if pendingRequest?.outcome == .waiting { pendingRequest?.outcome = .cancelled }
+    }
+
+    /// Everything that has to be in order before anyone may even ask for a session.
+    private func requireControl() throws(Rejection) {
+        refreshWriteAccess()
+        let blockers = blockers()
+        guard writer != nil, blockers.isEmpty else {
+            throw .controlUnavailable(blockers.map(StatusReport.Message.init))
+        }
     }
 
     private func requireActiveUser(_ peer: Peer, role: Peer.Role) throws(Rejection) {

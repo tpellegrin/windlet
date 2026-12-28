@@ -5,7 +5,9 @@ import WindletService
 
 /// Runs the production service on a simulated Mac, with a simulated app that holds the session.
 ///
-/// Simulated time only moves here, between control cycles, so runs are exact and repeatable.
+/// Simulated time only moves here, between control cycles, so runs are exact and repeatable. A cycle
+/// runs when the service says that it is due, and at no other time, as `ServiceLoop` does it. A
+/// command that forgets to ask for the next cycle therefore takes as long here as it really would.
 public actor SimulatedSession {
     public struct Moment: Sendable {
         public let at: Duration
@@ -27,6 +29,8 @@ public actor SimulatedSession {
     private var sequence: UInt64 = 0
     private var nextRenewal: Duration = .zero
     private var isAppHealthy = true
+    /// What the app read in its last report, which its messages have to quote.
+    private var knownEpoch: UInt64?
     private let origin: Duration
 
     public init(
@@ -40,16 +44,15 @@ public actor SimulatedSession {
         self.supervisedLimit = supervisedLimit
         self.tuning = tuning
         origin = mac.elapsed
-        service = Self.makeService(mac, log: eventLog, supervisedLimit: supervisedLimit, tuning: tuning)
+        service = mac.makeService(
+            supervisedLimit: supervisedLimit, tuning: tuning, log: Self.record(mac, in: eventLog)
+        )
     }
 
-    private static func makeService(
-        _ mac: SimulatedMac,
-        log: OSAllocatedUnfairLock<[(at: Duration, event: ServiceEvent)]>,
-        supervisedLimit: Duration?,
-        tuning: AdaptiveTuning
-    ) -> ControlService {
-        mac.makeService(supervisedLimit: supervisedLimit, tuning: tuning) { event in
+    private static func record(
+        _ mac: SimulatedMac, in log: OSAllocatedUnfairLock<[(at: Duration, event: ServiceEvent)]>
+    ) -> @Sendable (ServiceEvent) -> Void {
+        { event in
             let now = mac.elapsed
             log.withLock { $0.append((now, event)) }
         }
@@ -64,22 +67,35 @@ public actor SimulatedSession {
     public func start() async {
         await service.start()
         await service.peerConnected(app)
+        readEpoch()
+    }
+
+    private func readEpoch() {
+        if case .status(let report, _) = service.board.reply(to: app) { knownEpoch = report.epoch }
     }
 
     @discardableResult
     public func begin(_ policy: AdaptivePolicy, timeLimit: Double? = nil) async throws -> SessionGrant {
-        let request = BeginSession(policy: policy, timeLimit: timeLimit, isSupervised: supervisedLimit != nil)
+        readEpoch()
+        let request = BeginSession(
+            policy: policy, timeLimit: timeLimit, isSupervised: supervisedLimit != nil, epoch: knownEpoch
+        )
         switch await service.handle(ServiceRequest(.begin(request)), from: app) {
         case .began(let grant, _):
-            self.grant = grant
-            sequence = 0
-            nextRenewal = mac.elapsed + .seconds(2)
+            keep(grant)
             return grant
         case .rejected(let rejection):
             throw rejection
         default:
             throw Rejection.malformed
         }
+    }
+
+    /// The app looks after this session from now on.
+    public func keep(_ grant: SessionGrant) {
+        self.grant = grant
+        sequence = 0
+        nextRenewal = mac.elapsed + .seconds(2)
     }
 
     @discardableResult
@@ -105,19 +121,38 @@ public actor SimulatedSession {
     }
 
     /// The service process dies without any cleanup, and launchd starts a new one.
-    public func restartService() async {
-        service = Self.makeService(mac, log: eventLog, supervisedLimit: supervisedLimit, tuning: tuning)
+    ///
+    /// - Parameters:
+    ///   - bootSession: what macOS tells the new instance. Nil if it does not say.
+    ///   - canWrite: false if the new instance has no right to change anything.
+    public func restartService(bootSession: String? = SimulatedMac.bootSession, canWrite: Bool = true) async {
+        service = mac.makeService(
+            supervisedLimit: supervisedLimit, canWrite: canWrite, records: mac, bootSession: bootSession,
+            tuning: tuning, log: Self.record(mac, in: eventLog)
+        )
         await service.start()
         await launchApp()
     }
 
     /// Lets the Mac sleep the way the real service does: return the fans first, then sleep.
     public func sleep(for duration: Duration) async {
-        await service.prepareForSleep()
-        for _ in 0..<60 where await !service.isHandedOver {
-            mac.advance(by: await service.tick())
-        }
+        await fallAsleep()
         mac.sleep(for: duration)
+        await wake()
+    }
+
+    /// macOS announces sleep and waits up to ten seconds for the fans.
+    public func fallAsleep() async {
+        await service.prepareForSleep()
+        let limit = mac.elapsed + .seconds(10)
+        while await !service.isHandedOver, mac.elapsed < limit {
+            await passTime(until: limit)
+            await handleWhatIsDue()
+        }
+    }
+
+    /// macOS says that the Mac is awake again. The app, if it still works, reports back a second later.
+    public func wake() async {
         await service.didWake()
         nextRenewal = mac.elapsed + .seconds(1)
     }
@@ -127,25 +162,50 @@ public actor SimulatedSession {
     public func run(for duration: Duration, until condition: (@Sendable (StatusReport) -> Bool)? = nil) async -> Bool {
         let end = mac.elapsed + duration
         while true {
-            await renewIfDue()
-            let delay = await service.tick()
-            let report = service.board.report()
-            timeline.append(Moment(at: elapsed, report: report, eventCount: eventLog.withLock { $0.count }))
-            if let condition, condition(report) { return true }
-            let remaining = end - mac.elapsed
-            guard remaining > .zero else { return false }
-            var step = min(delay, remaining)
-            if grant != nil, isAppHealthy { step = min(step, max(nextRenewal - mac.elapsed, .milliseconds(50))) }
-            mac.advance(by: step)
+            await handleWhatIsDue()
+            if let condition, condition(service.board.report()) { return true }
+            guard mac.elapsed < end else { return false }
+            await passTime(until: end)
         }
+    }
+
+    /// A sign of life from the app and the next cycle of the service, if it is time for them.
+    private func handleWhatIsDue() async {
+        await renewIfDue()
+        let now = mac.clock.now()
+        guard await service.dueAt.map({ now >= $0 }) ?? true else { return }
+        await service.tick()
+        let count = eventLog.withLock { $0.count }
+        timeline.append(Moment(at: elapsed, report: service.board.report(), eventCount: count))
+    }
+
+    /// Moves time on to whatever comes next.
+    private func passTime(until end: Duration) async {
+        var next = min(end, await service.dueAt?.offset ?? end)
+        if grant != nil, isAppHealthy { next = min(next, nextRenewal) }
+        // A cycle takes time, too. If the next one is due by now, it follows without a pause.
+        if next > mac.elapsed { mac.advance(by: next - mac.elapsed) }
     }
 
     private func renewIfDue() async {
         guard isAppHealthy, let grant, mac.elapsed >= nextRenewal else { return }
-        sequence += 1
         nextRenewal = mac.elapsed + .seconds(2)
-        let reply = await service.handle(ServiceRequest(.renew(session: grant.id, sequence: sequence)), from: app)
-        if case .rejected = reply { self.grant = nil }
+        var reply = await renew(grant)
+        if reply == .rejected(.superseded) {
+            // The Mac woke up since. The app looks at the report and tries again, like the real one.
+            readEpoch()
+            reply = await renew(grant)
+        }
+        switch reply {
+        case .rejected(.superseded): break
+        case .rejected: self.grant = nil
+        default: break
+        }
+    }
+
+    private func renew(_ grant: SessionGrant) async -> ServiceReply {
+        sequence += 1
+        return await send(.renew(session: grant.id, sequence: sequence, epoch: knownEpoch))
     }
 }
 
@@ -171,9 +231,9 @@ public struct SimulationMetrics: Codable, Hashable, Sendable {
         totalSeconds = await session.elapsed.inSeconds
         forcedSeconds = mac.forcedTime.inSeconds
         for case (_, .tookOver) in events { takeovers += 1 }
-        for case (_, .handoffConfirmed(let duration, _)) in events {
+        for case (_, .handoffConfirmed(let timing, _)) in events {
             confirmedReturns += 1
-            longestReturnSeconds = max(longestReturnSeconds, duration.inSeconds)
+            longestReturnSeconds = max(longestReturnSeconds, timing.toConfirmation.inSeconds)
         }
         hottestCelsius = timeline.compactMap { $0.report.hottest?.celsius }.max() ?? 0
         writes = mac.writes.count

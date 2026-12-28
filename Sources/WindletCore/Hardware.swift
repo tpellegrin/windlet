@@ -43,10 +43,22 @@ public struct FanLimits: Hashable, Codable, Sendable {
 public enum FanMode: Hashable, Codable, Sendable {
     /// macOS and the fan firmware choose the speed.
     case automatic
+    /// macOS has the fan here as well. The reference Mac reports this while macOS lets its fans rest.
+    ///
+    /// Apple documents none of these values. What is known about them is in docs/validation.md.
+    case system
     /// Software has taken the fan over.
     case forced
     /// A value Windlet does not understand. Always treated as uncertain, never as automatic.
     case unrecognized(UInt64)
+
+    /// Whether macOS has the fan. This is the only place that decides it.
+    public var belongsToMacOS: Bool {
+        switch self {
+        case .automatic, .system: true
+        case .forced, .unrecognized: false
+        }
+    }
 }
 
 public enum SensorGroup: String, Codable, Sendable, CaseIterable, Comparable {
@@ -193,13 +205,25 @@ public struct HardwareSample: Hashable, Sendable {
 /// Read access to the fan hardware. Deliberately has no way to change anything.
 public protocol FanHardwareReading: Sendable {
     func discover() throws(HardwareFailure) -> HardwareInventory
-    func sample(_ inventory: HardwareInventory) throws(HardwareFailure) -> HardwareSample
+    /// Reads every sensor and fan once. Asks before each one whether to go on; the readings it then
+    /// leaves out count as failed.
+    func sample(
+        _ inventory: HardwareInventory, while shouldContinue: () -> Bool
+    ) throws(HardwareFailure) -> HardwareSample
     func mode(of fan: FanID) throws(HardwareFailure) -> FanMode
     func target(of fan: FanID) throws(HardwareFailure) -> Double
 }
 
+extension FanHardwareReading {
+    public func sample(_ inventory: HardwareInventory) throws(HardwareFailure) -> HardwareSample {
+        try sample(inventory, while: { true })
+    }
+}
+
 /// The only three things Windlet can ever do to a fan. Held by the control service alone.
 public protocol FanHardwareWriting: Sendable {
+    /// Succeeds if a write could be made right now. Changes nothing.
+    func checkAccess() throws(HardwareFailure)
     func takeControl(of fan: FanID) throws(HardwareFailure)
     func setTarget(_ rpm: Double, of fan: FanDescriptor) throws(HardwareFailure)
     func returnToAutomatic(_ fan: FanID) throws(HardwareFailure)

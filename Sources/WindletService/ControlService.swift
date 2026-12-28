@@ -10,12 +10,15 @@ public actor ControlService {
     public struct Configuration: Sendable {
         public var source: StatusReport.Source
         public var host: HostIdentity
-        /// Identifies this boot in ownership records.
-        public var bootSession: String
+        /// Identifies this boot in ownership records. Nil if macOS does not say.
+        public var bootSession: String?
         /// Reasons known in advance why this copy may not control fans here.
         public var standingBlockers: [ControlBlocker]
         /// Set by supervised validation builds.
         public var supervisedLimit: Duration?
+        /// Whether somebody has to promise to warn about sleep before the fans may be taken over. The
+        /// simulation has no sleep of its own and needs nobody.
+        public var needsSleepWarnings = false
         public var tuning = AdaptiveTuning()
 
         public var cycle: Duration = .seconds(2)
@@ -36,7 +39,7 @@ public actor ControlService {
         public init(
             source: StatusReport.Source,
             host: HostIdentity,
-            bootSession: String,
+            bootSession: String?,
             standingBlockers: [ControlBlocker],
             supervisedLimit: Duration? = nil
         ) {
@@ -46,16 +49,6 @@ public actor ControlService {
             self.standingBlockers = standingBlockers
             self.supervisedLimit = supervisedLimit
         }
-    }
-
-    struct Session {
-        let id: UUID
-        let owner: Peer
-        let startedAt: MonotonicInstant
-        var policy: AdaptivePolicy
-        var endsAt: MonotonicInstant?
-        var leaseEndsAt: MonotonicInstant
-        var lastSequence: UInt64 = 0
     }
 
     struct HeldFan {
@@ -73,10 +66,17 @@ public actor ControlService {
     }
 
     struct PendingRequest: Sendable {
-        var request: AdaptiveRequest
-        var user: UInt32
-        var expiresAt: MonotonicInstant
-        var outcome: AdaptiveRequest.Outcome = .waiting
+        let request: AdaptiveRequest
+        let requester: Peer
+        let expiresAt: MonotonicInstant
+        var outcome = AdaptiveRequest.Outcome.waiting
+    }
+
+    struct Transition {
+        let id: Int
+        let kind: StatusReport.Transition.Kind
+        let reason: StatusReport.Message
+        let at: MonotonicInstant
     }
 
     let configuration: Configuration
@@ -91,12 +91,14 @@ public actor ControlService {
     /// Answers status questions without entering the actor.
     public nonisolated let board: StatusBoard
     public nonisolated let heartbeat: Heartbeat
+    nonisolated let line = WaitingLine()
     private nonisolated let executor = DedicatedExecutor(label: "windlet.control")
     public nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
     var inventory: HardwareInventory?
     /// The inventory still describes this Mac as far as anyone knows, but should be read again.
     var isInventoryStale = false
+    private var discoveredAt: MonotonicInstant?
     var discoveryFailure: HardwareFailure?
     var hasLegacyController = false
     var assessor = TelemetryAssessor()
@@ -104,17 +106,32 @@ public actor ControlService {
     var engine: AdaptiveEngine
     var conditions: HostConditions
 
-    var session: Session?
+    var session: Session? {
+        // A request from the command line is about the situation it was made in.
+        didSet { if session?.id != oldValue?.id { cancelPendingRequest() } }
+    }
     var control = Control.none
     var hasVerifiedTakeover = false
-    /// A previous instance left something behind that could not be dealt with yet.
-    var needsRecovery = false
+    /// See `StatusReport.epoch`.
+    var epoch = ControlService.newEpoch()
+    var hasSleepWarnings: Bool
+    /// Why the last attempt to get write access failed. Nil while nothing is known to be wrong.
+    var accessFailure: HardwareFailure?
+    private var nextAccessCheck: MonotonicInstant?
     var isAsleep = false
     var isStopping = false
     var lastDecision: Decision?
     var lastRelease: (reason: ReleaseReason, isConfirmed: Bool)?
+    var transitions: [Transition] = []
+    private var transitionCount = ControlService.newTransitionCount()
     var connectedApps: Set<Peer> = []
     var pendingRequest: PendingRequest?
+
+    /// There is no usable reading, so the next one comes soon and is not cut short.
+    private var isReadingOwed = false
+    private var ringer: (@Sendable () -> Void)?
+    /// When the next cycle has to run. Nil before the first one.
+    public private(set) var dueAt: MonotonicInstant?
 
     public init(
         configuration: Configuration,
@@ -135,6 +152,7 @@ public actor ControlService {
         self.log = log
         engine = AdaptiveEngine(tuning: configuration.tuning)
         conditions = HostConditions(power: .unknown)
+        hasSleepWarnings = !configuration.needsSleepWarnings
         heartbeat = Heartbeat(clock: awakeClock)
         board = StatusBoard(
             initial: StatusReport(
@@ -154,16 +172,18 @@ public actor ControlService {
     /// Must run once before anything else. Cleans up after a previous instance that did not get to.
     public func start() {
         conditions = host.conditions()
-        discoverIfNeeded()
+        refreshWriteAccess()
         recoverPreviousOwnership()
-        // The first client should find readings, not an empty report.
-        readTelemetry()
+        // The first client should find readings, not an empty report. But fans on their way back
+        // to macOS do not wait for that.
+        if hasTimeToRead { readTelemetry() }
         publish()
     }
 
     /// One control cycle. Returns how long to wait before the next one.
     ///
-    /// Extra calls are harmless, so events such as a thermal pressure change simply call it early.
+    /// Only for whoever runs the service, normally `ServiceLoop`. An early cycle is harmless, but it
+    /// has to go through the loop, which would otherwise not learn when the next one is due.
     @discardableResult
     public func tick() -> Duration {
         heartbeat.beat()
@@ -171,45 +191,105 @@ public actor ControlService {
 
         conditions = host.conditions()
         endSessionIfDue()
-        readTelemetry()
-        if needsRecovery { recoverPreviousOwnership() }
-        switch control {
-        case .none: considerTakingOver()
-        case .holding(let fans): regulate(fans)
-        case .returning, .unconfirmed: continueHandoff()
+        // The way back comes before everything that might take a while.
+        continueHandoff()
+        if hasTimeToRead, readTelemetry(isInterruptible: !isReadingOwed) {
+            switch control {
+            case .none: considerTakingOver()
+            case .holding(let fans): regulate(fans)
+            case .returning, .unconfirmed: break
+            }
         }
+        // Reading and writing take time, too, and the session may have run out over it.
+        endSessionIfDue()
+        retryWriteAccessIfDue()
         expirePendingRequest()
         publish()
-        return delayUntilNextTick()
+        return planNextCycle()
+    }
+
+    /// A slow reading must not hold up the next step of a return.
+    private var hasTimeToRead: Bool {
+        guard case .returning(let handoff) = control else { return true }
+        return handoff.nextStep.since(clock.now()) >= assessor.maximumReadTime
+    }
+
+    /// Whether something will call `prepareForSleep()` in time. Without that there is no takeover.
+    public func setSleepWarnings(areAvailable: Bool) {
+        hasSleepWarnings = areAvailable || !configuration.needsSleepWarnings
+        if !hasSleepWarnings { endSession(.controlNotAllowed) }
+        settle()
     }
 
     /// Returns the fans before sleep. The session stays armed and resumes waiting after wake.
-    public func prepareForSleep() {
-        isAsleep = true
-        if case .holding = control { release(.systemSleep) }
-        publish()
+    public nonisolated func prepareForSleep() async {
+        await promptly { service in
+            service.isAsleep = true
+            service.release(.systemSleep)
+            service.settle()
+        }
     }
 
-    /// Everything read before sleep is out of date, including which hardware is there.
-    public func didWake() {
+    /// Everything known from before sleep is out of date: the readings, which hardware is there, and
+    /// whether the app still works.
+    public nonisolated func didWake() async {
+        await promptly { $0.wake() }
+    }
+
+    private func wake() {
         isAsleep = false
         // Normally done long before. If the warning never came, do it now.
-        if case .holding = control { release(.systemSleep) }
+        release(.systemSleep)
         isInventoryStale = true
+        isReadingOwed = true
+        telemetry = TelemetryAssessment(takenAt: nil)
         assessor.reset()
         engine.reset()
         lastDecision = nil
-        // The app was asleep too. Give it one lease to report back.
+        // The app was asleep as well, so it gets one lease to report back. That alone permits nothing:
+        // until a renewal from after this moment arrives, macOS keeps the fans, however hot it gets.
+        beginEpoch()
+        session?.isOwnerPresent = false
         session?.leaseEndsAt = clock.now() + configuration.lease
-        publish()
+        settle()
     }
 
     /// Ends everything before the process exits. Keep calling `tick()` until `isHandedOver`.
-    public func stop() {
-        isStopping = true
-        endSession(.serviceStopping)
-        publish()
+    public nonisolated func stop() async {
+        await promptly { service in
+            service.isStopping = true
+            service.beginEpoch()
+            service.endSession(.serviceStopping)
+            service.settle()
+        }
     }
+
+    /// Everything that comes from outside enters here. It may be about giving the fans back, or keep
+    /// such a request waiting, so a reading that is still going on makes way for it.
+    nonisolated func promptly<Result: Sendable>(
+        _ body: @Sendable (isolated ControlService) -> Result
+    ) async -> Result {
+        line.enter()
+        return await run { service in
+            service.line.leave()
+            return body(service)
+        }
+    }
+
+    private func run<Result: Sendable>(_ body: @Sendable (isolated ControlService) -> Result) -> Result {
+        body(self)
+    }
+
+    /// Earlier requests to start and earlier signs of life do not count from here on, whether they
+    /// are waiting here or still on their way.
+    func beginEpoch() {
+        epoch = Self.newEpoch()
+        cancelPendingRequest()
+    }
+
+    /// Random, so that a new instance does not repeat one. Not a secret: who may do what depends on the
+    /// connection alone. Small enough to survive as a JSON number in any reader.
+    private static func newEpoch() -> UInt64 { .random(in: 1...(1 << 53)) }
 
     /// True when Windlet has nothing left to return.
     public var isHandedOver: Bool {
@@ -218,12 +298,16 @@ public actor ControlService {
     }
 
     /// True when the process could end now without anyone noticing.
-    public var isIdle: Bool { isHandedOver && session == nil && !needsRecovery }
+    public var isIdle: Bool { isHandedOver && session == nil }
 
     // MARK: - Reading
 
     private func discoverIfNeeded() {
-        guard inventory == nil || isInventoryStale else { return }
+        // A sensor that does not answer right after a wake may do so a moment later.
+        let isIncomplete = inventory?.missingSensors.isEmpty == false
+        let isOld = discoveredAt.map { clock.now().since($0) >= configuration.lateRetryInterval } ?? true
+        guard inventory == nil || isInventoryStale || (isIncomplete && isOld) else { return }
+        discoveredAt = clock.now()
         do {
             inventory = try reader.discover()
             discoveryFailure = nil
@@ -235,14 +319,25 @@ public actor ControlService {
         hasLegacyController = host.isLegacyControllerRunning()
     }
 
-    private func readTelemetry() {
-        if isHandedOver { discoverIfNeeded() }
+    /// Returns false if the reading was cut short because someone is waiting. Then nothing may be
+    /// concluded from it.
+    @discardableResult
+    func readTelemetry(isInterruptible: Bool = false) -> Bool {
+        // The limits of a fan must not change while Windlet holds it.
+        if !isHolding { discoverIfNeeded() }
+        isReadingOwed = false
         guard let inventory else {
             telemetry = assessor.failure(discoveryFailure ?? .unavailable)
-            return
+            return true
         }
         do {
-            let sample = try reader.sample(inventory)
+            let start = clock.now()
+            let sample = try reader.sample(inventory, while: {
+                if isInterruptible, !line.isEmpty { isReadingOwed = true }
+                // One that takes too long would be discarded anyway.
+                return !isReadingOwed && clock.now().since(start) <= assessor.maximumReadTime
+            })
+            if isReadingOwed { return false }
             telemetry = assessor.assess(sample, inventory: inventory, now: clock.now())
         } catch {
             telemetry = assessor.failure(error)
@@ -254,13 +349,19 @@ public actor ControlService {
             default: false
             }
         }
-        if needsRediscovery, isHandedOver { isInventoryStale = true }
+        if needsRediscovery, !isHolding { isInventoryStale = true }
+        return true
+    }
+
+    var isHolding: Bool {
+        if case .holding = control { return true }
+        return false
     }
 
     // MARK: - Deciding
 
     private func considerTakingOver() {
-        guard let session, !isAsleep, !isStopping, let profile = inventory?.profile else {
+        guard let session, session.isOwnerPresent, !isAsleep, !isStopping, let profile = inventory?.profile else {
             lastDecision = nil
             return
         }
@@ -275,7 +376,18 @@ public actor ControlService {
             extremeCelsius: profile.extremeCelsius
         ))
         lastDecision = decision
-        if case .takeOver(let targets) = decision.action { takeOver(targets, decidedAt: decidedAt) }
+        if case .takeOver(let targets) = decision.action {
+            takeOver(targets, because: cause(of: decision, policy: session.policy), decidedAt: decidedAt)
+        }
+    }
+
+    private func cause(of decision: Decision, policy: AdaptivePolicy) -> StatusReport.Message {
+        if decision.isProtective { return StatusReport.Message(decision.reason) }
+        let start = policy.targetCelsius + configuration.tuning.entryMargin
+        return StatusReport.Message(
+            code: "sustained-heat",
+            text: "The Mac stayed at \(start.degreesText) or more for \(configuration.tuning.entryDwell.shortText)."
+        )
     }
 
     private func regulate(_ fans: [HeldFan]) {
@@ -317,9 +429,12 @@ public actor ControlService {
 
     // MARK: - Writing
 
-    private func takeOver(_ targets: [FanTarget], decidedAt: MonotonicInstant) {
+    private func takeOver(
+        _ targets: [FanTarget], because cause: StatusReport.Message, decidedAt: MonotonicInstant
+    ) {
         hasLegacyController = host.isLegacyControllerRunning()
         guard writer != nil, blockers().isEmpty else { return endSession(.controlNotAllowed) }
+        if let expiry = session?.expiry(at: clock.now()) { return endSession(expiry.reason, since: expiry.since) }
         // The record comes first. If it cannot be written, a crash could not be cleaned up.
         do {
             try records.save(OwnershipRecord(bootSession: configuration.bootSession, fans: targets.map(\.fan.id)))
@@ -340,6 +455,7 @@ public actor ControlService {
             }) else { return }
         }
         log(.tookOver(targets))
+        note(.tookOver, cause)
         write(targets, decidedAt: decidedAt)
     }
 
@@ -366,10 +482,15 @@ public actor ControlService {
         decidedAt: MonotonicInstant,
         _ operation: (any FanHardwareWriting) throws(HardwareFailure) -> Void
     ) -> Bool {
-        guard case .holding = control, let writer else { return false }
+        guard isHolding, let writer else { return false }
+        guard let session else {
+            release(.controlNotAllowed)
+            return false
+        }
+        // The write before this one may have taken long enough for the session to run out.
         let now = clock.now()
-        guard let session, now < session.leaseEndsAt else {
-            endSession(.leaseExpired)
+        if let expiry = session.expiry(at: now) {
+            endSession(expiry.reason, since: expiry.since)
             return false
         }
         guard now.since(decidedAt) <= configuration.maximumDecisionAge else {
@@ -390,37 +511,50 @@ public actor ControlService {
 
     private func endSessionIfDue() {
         guard let session, !isAsleep else { return }
-        let now = clock.now()
         if conditions.activeUser != session.owner.user {
             endSession(.userSwitched)
-        } else if now >= session.leaseEndsAt {
-            endSession(.leaseExpired)
-        } else if let end = session.endsAt, now >= end {
-            endSession(.timeLimit)
+        } else if let expiry = session.expiry(at: clock.now()) {
+            endSession(expiry.reason, since: expiry.since)
         }
     }
 
     /// Ends the session and, if Windlet has the fans, starts returning them immediately.
-    func endSession(_ reason: ReleaseReason) {
-        if case .holding = control { return release(reason) }
+    ///
+    /// - Parameter event: when the reason came up, if that was before now.
+    func endSession(_ reason: ReleaseReason, since event: MonotonicInstant? = nil) {
+        if isHolding { return release(reason, since: event) }
         guard session != nil else { return }
         session = nil
         log(.sessionEnded(reason))
-        if isHandedOver { lastRelease = (reason, isConfirmed: true) }
+        note(.ended, StatusReport.Message(reason))
+        if isHandedOver { lastRelease = (reason, isConfirmed: authority() == .macOS) }
     }
 
-    func release(_ reason: ReleaseReason) {
+    /// Lets go of the fans. Does nothing if Windlet does not have them.
+    func release(_ reason: ReleaseReason, since event: MonotonicInstant? = nil) {
         guard case .holding(let fans) = control else { return }
         log(.releasing(reason))
         if !reason.keepsSession { session = nil }
         lastRelease = (reason, isConfirmed: false)
-        beginHandoff(of: fans.map(\.verifier.fan.id))
+        beginHandoff(of: fans.map(\.verifier.fan.id), since: event)
     }
+
+    func note(_ kind: StatusReport.Transition.Kind, _ reason: StatusReport.Message) {
+        transitionCount += 1
+        transitions.append(Transition(id: transitionCount, kind: kind, reason: reason, at: clock.now()))
+        transitions = transitions.suffix(12)
+    }
+
+    /// Somewhere else each time, so that the numbers of two instances do not meet.
+    private static func newTransitionCount() -> Int { .random(in: 1...(1 << 40)) }
 
     /// Why Windlet may not control the fans right now, from what is known without reading again.
     func blockers() -> [ControlBlocker] {
         if !configuration.standingBlockers.isEmpty { return configuration.standingBlockers }
+        if isStopping { return [.serviceStopping] }
         if writer == nil { return [.hardwareUnavailable("no write access")] }
+        if let accessFailure { return [.hardwareUnavailable("no write access, \(accessFailure.summary)")] }
+        if !hasSleepWarnings { return [.noSleepWarning] }
         guard let inventory else {
             return [.hardwareUnavailable((discoveryFailure ?? .unavailable).summary)]
         }
@@ -436,19 +570,65 @@ public actor ControlService {
         return blockers
     }
 
+    /// Finds out whether writing would work, without writing. A connection that could not be opened
+    /// gets another chance here, under the same conditions as the first time.
+    func refreshWriteAccess() {
+        guard let writer else { return }
+        do {
+            try writer.checkAccess()
+            if accessFailure != nil { writeAccessReturned() }
+            accessFailure = nil
+        } catch {
+            accessFailure = error
+            nextAccessCheck = clock.now() + configuration.lateRetryInterval
+        }
+    }
+
+    private func retryWriteAccessIfDue() {
+        if accessFailure != nil, let nextAccessCheck, clock.now() >= nextAccessCheck { refreshWriteAccess() }
+    }
+
+    // MARK: - Scheduling
+
+    /// Registers the loop that runs this service. It is called when something is due before the time
+    /// the last `tick()` returned, and at no other time.
+    func callWhenDueSooner(_ ringer: @escaping @Sendable () -> Void) {
+        self.ringer = ringer
+    }
+
+    /// Belongs at the end of everything that changes the state between two cycles.
+    func settle() {
+        publish()
+        let due = clock.now() + delayUntilNextTick()
+        guard let planned = dueAt, due < planned else { return }
+        dueAt = due
+        ringer?()
+    }
+
+    private func planNextCycle() -> Duration {
+        let delay = delayUntilNextTick()
+        dueAt = clock.now() + delay
+        return delay
+    }
+
     private func delayUntilNextTick() -> Duration {
         let now = clock.now()
+        // After a wake, or a reading that was cut short, there is nothing to go by yet.
+        if isReadingOwed, hasTimeToRead { return .milliseconds(50) }
         var delay = configuration.cycle
         switch control {
         case .returning(let handoff):
             delay = handoff.nextStep.since(now)
+        case .unconfirmed(let handoff) where handoff.automaticSince != nil:
+            delay = configuration.recheck
         case .holding where !hasVerifiedTakeover || lastDecision?.recheckSoon == true:
             delay = configuration.recheck
         default:
             break
         }
-        // Wake up exactly when the session is due rather than up to a cycle later.
-        if let session {
+        // Wake up exactly when the session is due rather than up to a cycle later. While the Mac sleeps no
+        // deadline counts, although macOS may let this process run in between. `wake()` decides about them.
+        if let session, !isAsleep {
             delay = min(delay, session.leaseEndsAt.since(now), session.endsAt?.since(now) ?? delay)
         }
         return max(delay, .milliseconds(50))

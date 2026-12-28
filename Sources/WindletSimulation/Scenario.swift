@@ -93,7 +93,7 @@ public struct Scenario: Sendable {
             await session.restartService()
             await session.run(for: .seconds(10))
         },
-        Scenario(name: "sleep", summary: "The lid closes for an hour in the middle of a session") { session in
+        Scenario(name: "sleep", summary: "The Mac sleeps for an hour in the middle of a session") { session in
             try await session.reachControl(cpu: 80, gpu: 60)
             await session.sleep(for: .seconds(3600))
             session.mac.setTemperatures(cpu: 45, gpu: 42)
@@ -181,6 +181,6 @@ public struct SimulationRecord: Codable, Sendable {
         events = await session.events.map { Event(seconds: $0.at.inSeconds, text: $0.event.summary) }
         metrics = await SimulationMetrics(session)
         final = await session.report
-        macOSHasFans = session.mac.modes.allSatisfy { $0 == 0 }
+        macOSHasFans = session.mac.macOSHasFans
     }
 }

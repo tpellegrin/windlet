@@ -14,17 +14,36 @@ struct Presentation: Hashable {
     /// Set when this app can only watch.
     let tag: String?
     let text: String
+    /// When a session ends by itself.
+    let timeLimit: String?
+    /// The last time the fans or the session changed hands, and why.
+    let lastChange: String?
     let symbol: String
     let tone: Tone
+    /// What the button is called that ends everything.
+    let returnTitle: String
     let action: Action?
 
     init(
         report: StatusReport,
         setup: ServiceSetupState,
         serviceFailure: ServiceConnectionFailure? = nil,
+        isStopUnanswered: Bool = false,
         isFromCommandLine: Bool = false,
         needsSupervision: Bool = false
     ) {
+        timeLimit = report.session?.secondsRemaining.map { "Adaptive ends in \(Duration.seconds($0).shortText)." }
+        guard !isStopUnanswered else {
+            title = "Stop not confirmed"
+            tag = nil
+            text = Self.explainUnansweredStop(serviceFailure ?? .unreachable, report)
+            lastChange = nil
+            (symbol, tone) = ("exclamationmark.triangle.fill", .fault)
+            returnTitle = "Try Again"
+            action = nil
+            return
+        }
+
         let isAwaitingApproval = setup == .awaitingApproval && report.phase == .system && report.authority == .macOS
         title = isAwaitingApproval ? "Waiting for approval" : report.stateTitle
         tag = report.source == .directReadOnly && report.phase == .system ? report.sourceTitle : nil
@@ -44,8 +63,17 @@ struct Presentation: Hashable {
         if report.phase == .system || report.phase == .unavailable, let blocker {
             sentences.append(isOnlyServiceMissing ? Self.advice(setup, serviceFailure) : blocker.text)
         }
-        text = sentences.joined(separator: " ")
+        let text = sentences.joined(separator: " ")
+        self.text = text
+        lastChange = report.transitions.last.map { change in
+            text.contains(change.reason.text) ? change.text : "\(change.text) \(change.reason.text)"
+        }
 
+        returnTitle = switch report.phase {
+        case .waiting: "End Adaptive"
+        case .unconfirmed: "Try Again"
+        default: "Return to System"
+        }
         action = switch report.phase {
         case .system where report.authority == .macOS && blocker == nil:
             needsSupervision ? .confirmPresence : .startAdaptive
@@ -60,6 +88,18 @@ struct Presentation: Hashable {
         default:
             nil
         }
+    }
+
+    /// Says what is known and what is not. That the fans are with macOS right now does not mean that
+    /// Adaptive is over.
+    private static func explainUnansweredStop(_ failure: ServiceConnectionFailure, _ report: StatusReport) -> String {
+        var sentences = [
+            failure.summary, "Adaptive may still be on. Windlet keeps asking.",
+            "A working service also ends it by itself within ten seconds without this app.",
+        ]
+        if report.phase != .unavailable { sentences.append("Right now: \(report.authorityText)") }
+        sentences.append(StatusReport.unconfirmedAdvice)
+        return sentences.joined(separator: " ")
     }
 
     /// Endings the person asked for need no explanation.
@@ -112,7 +152,11 @@ struct MenuBarLabel: Hashable {
         if report.source == .simulation { spoken += " simulation" }
         spoken += ", \(presentation.title)"
         if let tag = presentation.tag { spoken += ", \(tag.lowercased())" }
-        if let hottest { spoken += ", \(hottest.group.title) \(hottest.celsius.degreesText)" }
+        if let hottest {
+            spoken += ", \(hottest.group.title) \(hottest.celsius.degreesText)"
+        } else if report.phase != .unavailable, let coverage = report.coverage, !coverage.isComplete {
+            spoken += ", only \(coverage.summary) readable"
+        }
         spokenText = spoken
     }
 }

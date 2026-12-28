@@ -17,6 +17,8 @@ public final class SimulatedMac: Sendable {
             case target(Double)
         }
 
+        public let startedAt: Duration
+        /// When the call returned.
         public let at: Duration
         public let fan: Int
         public let kind: Kind
@@ -37,6 +39,8 @@ public final class SimulatedMac: Sendable {
         public var refusesReturnOf: Set<Int> = []
         public var ignoresReturnOf: Set<Int> = []
         public var refusesTargetOf: Set<Int> = []
+        /// Reports this mode, whatever it really is.
+        public var reportedMode: [Int: UInt8] = [:]
 
         public var missingSensors: Set<String> = []
         public var sensorOverrides: [String: Float] = [:]
@@ -45,6 +49,9 @@ public final class SimulatedMac: Sendable {
         public var answerLength: Int?
         /// Every call fails in IOKit.
         public var isUnreachable = false
+        /// Only the connection for reading, or only the one for writing, fails. They are separate.
+        public var isUnreadable = false
+        public var isUnwritable = false
         public var reportedFanCount: Int?
         /// Simulated time each call takes.
         public var latency: Duration = .microseconds(50)
@@ -55,15 +62,20 @@ public final class SimulatedMac: Sendable {
     }
 
     struct Fan {
+        /// What the reference Mac reports while macOS lets a fan rest. A turning fan reports 0.
+        static let atRest: UInt8 = 3
+
         let limits: FanLimits
         var speed: Double
         var target: Double
-        var mode: UInt8 = 0
+        var mode = Fan.atRest
         var startDelay = 0.0
     }
 
     struct State {
         var clock: Duration = .seconds(1000)
+        /// When the call that is being answered began.
+        var callStartedAt: Duration = .zero
         var asleep: Duration = .zero
         var fans: [Fan]
         var thermal: ThermalModel
@@ -182,6 +194,8 @@ public final class SimulatedMac: Sendable {
     /// Calls that ran into `blockCalls()`.
     public var blockedCalls: Int { state.withLock { $0.blockedCalls } }
     public var modes: [UInt8] { state.withLock { $0.fans.map(\.mode) } }
+    /// Whether macOS really has every fan, whatever the fans report.
+    public var macOSHasFans: Bool { state.withLock { $0.fans.allSatisfy { $0.mode != 1 } } }
     public var speeds: [Double] { state.withLock { $0.fans.map(\.speed) } }
     public var targets: [Double] { state.withLock { $0.fans.map(\.target) } }
     /// Time during which at least one fan was in forced mode.
@@ -196,24 +210,33 @@ extension SimulatedMac: SMCReadTransport, SMCWriteTransport {
     private static let missingKeyResult: UInt8 = 0x84
     private static let refusedResult: UInt8 = 0x82
 
+    private static let unreachable = HardwareFailure.transport(-536_870_185)
+
     public func exchange(_ request: SMCReadRequest) throws(HardwareFailure) -> [UInt8] {
-        try respond(to: request.message.bytes)
+        try respond(to: request.message.bytes, unless: \.isUnreadable)
+    }
+
+    public func checkAccess() throws(HardwareFailure) {
+        if state.withLock({ $0.faults.isUnreachable || $0.faults.isUnwritable }) { throw Self.unreachable }
     }
 
     public func submit(_ request: SMCWriteRequest) throws(HardwareFailure) -> [UInt8] {
-        try respond(to: request.message.bytes)
+        try respond(to: request.message.bytes, unless: \.isUnwritable)
     }
 
     /// Parses the raw request itself instead of using the codec under test.
-    private func respond(to bytes: [UInt8]) throws(HardwareFailure) -> [UInt8] {
+    private func respond(
+        to bytes: [UInt8], unless isClosed: @Sendable (Faults) -> Bool
+    ) throws(HardwareFailure) -> [UInt8] {
         if let gate = state.withLock({ state in
             if state.gate != nil { state.blockedCalls += 1 }
             return state.gate
         }) { gate.wait() }
         let answer: Result<[UInt8], HardwareFailure> = state.withLock { state in
+            state.callStartedAt = state.clock
             state.clock += state.faults.latency
             if bytes.count > 42, bytes[42] == 6 { state.clock += state.faults.writeLatency }
-            if state.faults.isUnreachable { return .failure(.transport(-536_870_185)) }
+            if state.faults.isUnreachable || isClosed(state.faults) { return .failure(Self.unreachable) }
             guard bytes.count == 80 else { return .failure(.transport(-536_870_206)) }
 
             let key = String(decoding: bytes[0..<4].reversed(), as: UTF8.self)
@@ -256,7 +279,7 @@ extension SimulatedMac.State {
             case "Mn": return float(fan.limits.minimum)
             case "Mx": return float(fan.limits.maximum)
             case "Tg": return float(fan.target)
-            case "Md": return ("ui8 ", [fan.mode])
+            case "Md": return ("ui8 ", [faults.reportedMode[index] ?? fan.mode])
             default: return nil
             }
         }
@@ -280,23 +303,27 @@ extension SimulatedMac.State {
         }
         switch key.suffix(2) {
         case "Md" where payload == [1]:
-            writes.append(.init(at: clock, fan: index, kind: .takeControl))
+            note(.takeControl, of: index)
             if faults.refusesControlOf.contains(index) { return Self.answer(result: 0x82) }
             if !faults.ignoresControlOf.contains(index) { fans[index].mode = 1 }
         case "Md" where payload == [0]:
-            writes.append(.init(at: clock, fan: index, kind: .returnToAutomatic))
+            note(.returnToAutomatic, of: index)
             if faults.refusesReturnOf.contains(index) { return Self.answer(result: 0x82) }
             if !faults.ignoresReturnOf.contains(index) { fans[index].mode = 0 }
         case "Tg" where payload.count == 4:
             let pattern = payload.enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * UInt32($1.offset)) }
             let rpm = Double(Float(bitPattern: pattern))
-            writes.append(.init(at: clock, fan: index, kind: .target(rpm)))
+            note(.target(rpm), of: index)
             if faults.refusesTargetOf.contains(index) { return Self.answer(result: 0x82) }
             if !faults.discardsTargetOf.contains(index) { fans[index].target = rpm }
         default:
             return Self.answer(result: 0x82)
         }
         return Self.answer()
+    }
+
+    private mutating func note(_ kind: SimulatedMac.Write.Kind, of fan: Int) {
+        writes.append(SimulatedMac.Write(startedAt: callStartedAt, at: clock, fan: fan, kind: kind))
     }
 }
 
@@ -337,27 +364,44 @@ extension SimulatedMac: HostMonitoring, OwnershipRecords {
     public var awakeClock: any MonotonicClock { Clock(mac: self, countsSleep: false) }
 
     /// The production service on top of this Mac.
+    ///
+    /// - Parameters:
+    ///   - canWrite: false for a process without the right to change anything.
+    ///   - records: by default this Mac's record, or none for a process that only monitors.
     public func makeService(
         blockers: [ControlBlocker] = [],
         supervisedLimit: Duration? = nil,
         canWrite: Bool = true,
+        records: (any OwnershipRecords)? = nil,
+        bootSession: String? = SimulatedMac.bootSession,
+        needsSleepWarnings: Bool = false,
         tuning: AdaptiveTuning = AdaptiveTuning(),
         log: @escaping @Sendable (ServiceEvent) -> Void = { _ in }
     ) -> ControlService {
         var configuration = ControlService.Configuration(
             source: .simulation,
             host: Self.host,
-            bootSession: Self.bootSession,
+            bootSession: bootSession,
             standingBlockers: blockers,
             supervisedLimit: supervisedLimit
         )
+        configuration.needsSleepWarnings = needsSleepWarnings
         configuration.tuning = tuning
-        return ControlService(
+        return makeService(configuration: configuration, canWrite: canWrite, records: records, log: log)
+    }
+
+    public func makeService(
+        configuration: ControlService.Configuration,
+        canWrite: Bool = true,
+        records: (any OwnershipRecords)? = nil,
+        log: @escaping @Sendable (ServiceEvent) -> Void = { _ in }
+    ) -> ControlService {
+        ControlService(
             configuration: configuration,
             reader: SMCFanReader(transport: self, model: Self.host.model, clock: clock),
             writer: canWrite ? SMCFanWriter(transport: self) : nil,
             host: self,
-            records: canWrite ? self : NoOwnershipRecords(),
+            records: records ?? (canWrite ? self : NoOwnershipRecords()),
             clock: clock,
             awakeClock: awakeClock,
             log: log

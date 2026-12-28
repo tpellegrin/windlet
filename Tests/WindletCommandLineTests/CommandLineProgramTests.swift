@@ -20,10 +20,25 @@ import Testing
     private let session = SimulatedSession()
     private let output = Output()
 
-    /// - Parameter duringPause: what the rest of the world does while the program waits.
+    /// A connection on which some requests get lost.
+    private struct LossyClient: ServiceClient {
+        let client: LocalServiceClient
+        let loses: @Sendable (ServiceCommand) -> Bool
+
+        func send(_ command: ServiceCommand) async throws(ServiceConnectionFailure) -> ServiceReply {
+            if loses(command) { throw .timedOut }
+            return try await client.send(command)
+        }
+    }
+
+    /// - Parameters:
+    ///   - duringPause: what the rest of the world does while the program waits.
+    ///   - loses: the requests that never reach the service.
     private func program(
         hasService: Bool = true,
-        duringPause: @escaping @Sendable (SimulatedSession) async -> Void = { await $0.run(for: .milliseconds(250)) }
+        user: UInt32 = SimulatedMac.user,
+        duringPause: @escaping @Sendable (SimulatedSession) async -> Void = { await $0.run(for: .milliseconds(250)) },
+        losing loses: @escaping @Sendable (ServiceCommand) -> Bool = { _ in false }
     ) async -> CommandLineProgram {
         let session = session
         let service = await session.service
@@ -36,8 +51,10 @@ import Testing
                 await monitor.tick()
                 return monitor.board.report()
             },
-            service: hasService
-                ? LocalServiceClient(service: service, peer: Peer(role: .commandLine, user: SimulatedMac.user)) : nil,
+            service: hasService ? LossyClient(
+                client: LocalServiceClient(service: service, peer: Peer(role: .commandLine, user: user)),
+                loses: loses
+            ) : nil,
             diagnose: {
                 await monitor.tick()
                 let report = monitor.board.report()
@@ -46,15 +63,17 @@ import Testing
                     possibleFanTools: [], service: nil, first: report, second: report
                 ))
             },
-            pause: { _ in await duringPause(session) }
+            pause: { _ in await duringPause(session) },
+            uptime: { session.mac.elapsed }
         ))
     }
 
     /// What the app does with a request from the command line.
     @Sendable private static func acceptingApp(_ session: SimulatedSession) async {
         guard case .status(_, let request?) = await session.send(.status) else { return }
-        let began = (try? await session.begin(request.policy, timeLimit: request.timeLimit)) != nil
-        await session.send(.answerRequest(id: request.id, isAccepted: began))
+        if case .began(let grant, _) = await session.send(.answerRequest(id: request.id, isAccepted: true)) {
+            await session.keep(grant)
+        }
     }
 
     // MARK: - Reading
@@ -109,7 +128,7 @@ import Testing
         await session.run(for: .seconds(30))
         #expect(session.mac.modes == [1, 1])
         #expect(await program().run(["system"]) == .success)
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(output.text.contains("confirmed by reading both"))
     }
 
@@ -130,6 +149,69 @@ import Testing
         #expect(await program(hasService: false).run(["system"]) == .notWithSystem)
         #expect(output.errorText.contains("Another app"))
         #expect(session.mac.writes.isEmpty)
+    }
+
+    @Sendable private static func isRelease(_ command: ServiceCommand) -> Bool {
+        if case .release = command { true } else { false }
+    }
+
+    /// Adaptive is armed and waits for heat, so the fans are in automatic mode all along.
+    private func arm() async throws {
+        await session.start()
+        try await session.begin(.standard)
+        await session.run(for: .seconds(4))
+        #expect(session.mac.macOSHasFans)
+    }
+
+    @Test func systemIsNotDoneBecauseTheFansLookFine() async throws {
+        try await arm()
+        #expect(await program(losing: Self.isRelease).run(["system"]) == .notWithSystem)
+        #expect(await session.report.session != nil, "the dangerous state: nobody ended it")
+        #expect(output.text.isEmpty)
+        #expect(output.errorText.contains("it is not confirmed that Adaptive has ended"))
+        #expect(output.errorText.contains("Right now: macOS controls the fans."))
+    }
+
+    @Test func systemIsNotDoneBecauseSomeoneElseHasTheFans() async throws {
+        try await arm()
+        session.mac.takeFansElsewhere(rpm: 3000)
+        #expect(await program(losing: Self.isRelease).run(["system"]) == .notWithSystem)
+        #expect(output.text.isEmpty)
+        #expect(output.errorText.contains("Right now: Another app controls the fans."))
+    }
+
+    @Test func anAcceptedRequestIsNotAConfirmedReturn() async throws {
+        await session.start()
+        try await session.begin(.standard)
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        await session.run(for: .seconds(30))
+        #expect(session.mac.modes == [1, 1])
+        #expect(await program(losing: { $0 == .status }).run(["system"]) == .notWithSystem)
+        #expect(output.text.isEmpty)
+        #expect(output.errorText.contains("the return of the fans is not confirmed"))
+    }
+
+    @Test func systemPassesOnARefusal() async throws {
+        try await arm()
+        // Not the user at the screen, and not the one whose session it is.
+        #expect(await program(user: 503).run(["system"]) == .notDone)
+        #expect(output.errorText.contains("Only the user at the screen"))
+        #expect(await session.report.session != nil)
+    }
+
+    @Test func systemNoticesANewStart() async throws {
+        await session.start()
+        try await session.begin(.standard)
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        await session.run(for: .seconds(30))
+        session.mac.setTemperatures(cpu: 60, gpu: 50)
+        let code = await program { session in
+            await session.run(for: .seconds(1))
+            _ = try? await session.begin(.standard)
+        }.run(["system"])
+        #expect(await session.report.session != nil)
+        #expect(code == .notDone)
+        #expect(output.errorText.contains("started it again since"))
     }
 
     // MARK: - Adaptive
@@ -168,6 +250,25 @@ import Testing
         #expect(output.errorText.contains("declined"))
     }
 
+    @Test func adaptiveSaysWhenAStopCameFirst() async {
+        await session.start()
+        #expect(await program { await $0.send(.release(quitting: false)) }.run(["adaptive"]) == .notDone)
+        #expect(output.errorText.contains("cancelled"))
+        #expect(await session.report.session == nil)
+    }
+
+    /// The app agrees, but by then the service has lost its access to the fans.
+    @Test func adaptivePassesOnTheReasonForARefusal() async {
+        await session.start()
+        let code = await program { session in
+            session.mac.configure { $0.isUnwritable = true }
+            await Self.acceptingApp(session)
+        }.run(["adaptive"])
+        #expect(code == .notDone)
+        #expect(output.errorText.contains("no write access"))
+        #expect(await session.report.session == nil)
+    }
+
     @Test func adaptiveExplainsWhyThisBuildCannot() async {
         #expect(await program(hasService: false).run(["adaptive"]) == .notAvailable)
         #expect(output.errorText.contains("development build"))
@@ -202,6 +303,16 @@ import Testing
         #expect(output.text.hasPrefix("SIMULATION"))
         #expect(output.text.contains("Synthetic data"))
         #expect(output.text.contains("All CPU temperature sensors are missing"))
+    }
+
+    /// Reading takes a few milliseconds of simulated time. They are not another minute, and no fan time.
+    @Test(arguments: [
+        ("inference", "Windlet had the fans for 12\u{00A0}min of 23\u{00A0}min."),
+        ("idle", "macOS had the fans the whole time, 1\u{00A0}h."),
+    ])
+    func theSummaryOfASimulationIsExact(name: String, sentence: String) async {
+        #expect(await program(hasService: false).run(["simulate", name]) == .success)
+        #expect(output.text.contains(sentence))
     }
 
     @Test func wrongUsageHasItsOwnCode() async {
@@ -243,6 +354,33 @@ import Testing
     @Test func theOldServiceIsAProblem() async {
         let diagnosis = await diagnose { $0.isLegacyControllerRunning = true }
         #expect(level("Other tools", in: diagnosis) == .problem)
+    }
+
+    /// What a Mac reports on which these sensors give nothing, and what `doctor` makes of it.
+    private func diagnose(without sensors: Set<String>) async -> (report: StatusReport, finding: Diagnosis.Finding?) {
+        let mac = SimulatedMac()
+        mac.configure { $0.missingSensors = sensors }
+        let monitor = mac.makeService(blockers: [.developmentBuild], canWrite: false)
+        await monitor.start()
+        let report = monitor.board.report()
+        let diagnosis = await diagnose { ($0.first, $0.second) = (report, report) }
+        return (report, diagnosis.findings.first { $0.subject == "Sensors" })
+    }
+
+    @Test func aMissingSensorIsCounted() async {
+        let (report, finding) = await diagnose(without: ["Tp01"])
+        #expect(finding?.level == .problem)
+        #expect(finding?.text.hasPrefix("Only 13 of 14 sensors can be read. The others read CPU ") == true, "\(finding?.text ?? "")")
+        #expect(finding?.text.hasSuffix("but the hottest may be missing.") == true, "\(finding?.text ?? "")")
+        #expect(Listing.status(report).contains("13 of 14"))
+    }
+
+    /// The GPU happens to be switched off while someone runs `doctor`. That must not read like a defect.
+    @Test func aGPUThatIsSwitchedOffIsExplained() async {
+        let (_, finding) = await diagnose(without: ["Tg05", "Tg0D", "Tg0L", "Tg0T"])
+        #expect(finding?.level == .problem)
+        #expect(finding?.text.hasPrefix("Only 10 of 14 sensors can be read. ") == true, "\(finding?.text ?? "")")
+        #expect(finding?.text.hasSuffix("That also happens while the GPU is switched off.") == true, "\(finding?.text ?? "")")
     }
 
     @Test func valuesThatStandStillAreMentioned() async {

@@ -78,22 +78,21 @@ import Testing
         }
     }
 
-    @Test func automaticModeMeansDifferentThingsBeforeAndAfterTakingOver() {
+    @Test(arguments: [FanMode.automatic, .system])
+    func aFanWithMacOSMeansDifferentThingsBeforeAndAfterTakingOver(mode: FanMode) {
         var new = FanVerifier(fan: .first, initialRPM: 1500, at: .seconds(0))
-        #expect(new.evaluate(state(1500, target: 1522, mode: .automatic), now: .seconds(0.5)) == .suspect(.modeNotAccepted))
+        #expect(new.evaluate(state(1500, target: 1522, mode: mode), now: .seconds(0.5)) == .suspect(.modeNotAccepted))
 
         var engaged = verifier(from: 1500, commanding: 1500)
         _ = engaged.evaluate(state(1500, target: 1500), now: .seconds(1))
-        #expect(
-            engaged.evaluate(state(1500, target: 1522, mode: .automatic), now: .seconds(2)) == .failed(.controlReclaimed)
-        )
+        #expect(engaged.evaluate(state(1500, target: 1522, mode: mode), now: .seconds(2)) == .failed(.controlReclaimed))
     }
 
     @Test func anUnknownModeFailsAtOnce() {
         var verifier = verifier(from: 1500, commanding: 1500)
         #expect(
-            verifier.evaluate(state(1500, target: 1500, mode: .unrecognized(3)), now: .seconds(1))
-                == .failed(.modeUnrecognized(3))
+            verifier.evaluate(state(1500, target: 1500, mode: .unrecognized(2)), now: .seconds(1))
+                == .failed(.modeUnrecognized(2))
         )
     }
 }

@@ -41,3 +41,28 @@ extension StatusReport {
         }
     }
 }
+
+extension StatusReport.Transition {
+    /// What happened, as a short sentence without its period.
+    public var title: String {
+        switch kind {
+        case .armed: "Adaptive started"
+        case .tookOver: "Windlet took over the fans"
+        case .returned: "macOS got the fans back"
+        case .takenByOthers: "Another app took the fans after Windlet let go"
+        case .returnFailed: "The return to macOS was not confirmed"
+        case .ended: "Adaptive ended"
+        }
+    }
+
+    /// "Windlet took over the fans 3 min ago."
+    public var text: String { "\(title) \(Duration.seconds(secondsAgo).shortText) ago." }
+}
+
+extension StatusReport.Fan {
+    /// The most Quiet asks of this fan: the limit in force, or else the usual one.
+    public var usualQuietLimitRPM: Double? {
+        quietLimitRPM ?? FanLimits(minimum: minimumRPM, maximum: maximumRPM)?
+            .rpm(forDemand: AdaptiveTuning().quietCeiling)
+    }
+}

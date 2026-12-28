@@ -53,6 +53,8 @@ check "the job restarts the service only after a failure" equal "$(value "$job" 
 check "macOS never ends the app without asking" equal "$(value "$info" NSSupportsSuddenTermination)" false
 check "no placeholder is left" not grep -rqE "@[A-Z]+@" "$info" "$job"
 check "the original license is included unchanged" cmp LICENSE "$app/Contents/Resources/LICENSE"
+revision=$(value "$info" WindletRevision 2> /dev/null) || revision=unknown
+echo "note     built from revision $revision"
 
 echo "# Code"
 for program in "$gui" "$service" "$cli"; do
@@ -69,9 +71,10 @@ done
 check "network use would be noticed" has_symbol /usr/bin/nc "_getaddrinfo"
 check "starting programs would be noticed" has_symbol /usr/bin/env "_execv"
 check "entitlements would be noticed" has_entitlements /usr/bin/log
-check "windletd can write to the fans" has_text "$service" AppleSMCWriteTransport
-check "the app cannot" not has_text "$gui" AppleSMCWriteTransport
-check "the command line tool cannot" not has_text "$cli" AppleSMCWriteTransport
+# Everything that can change a fan is in one module, and its name stays in every program that links it.
+check "windletd can write to the fans" has_text "$service" WindletPrivileged
+check "the app cannot" not has_text "$gui" WindletPrivileged
+check "the command line tool cannot" not has_text "$cli" WindletPrivileged
 
 echo "# Signatures"
 check "the signatures are intact" codesign --verify --strict --deep "$app"
@@ -82,6 +85,7 @@ team=$(signature "$app" TeamIdentifier)
 if [ "$team" = "not set" ]; then
     echo "note     no developer team, so this build monitors and simulates only"
 else
+    check "it was built from a committed revision" grep -qE '^[0-9a-f]+$' <<< "$revision"
     check "the service is signed by the same team" equal "$(signature "$service" TeamIdentifier)" "$team"
     check "the command line tool is signed by the same team" equal "$(signature "$cli" TeamIdentifier)" "$team"
     check "launchd accepts no other program as the service" \

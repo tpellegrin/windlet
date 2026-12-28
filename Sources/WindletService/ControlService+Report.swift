@@ -2,11 +2,14 @@ import WindletCore
 
 extension ControlService {
     func publish() {
-        board.publish(makeReport(), takenAt: telemetry.takenAt, request: pendingRequest)
+        board.publish(
+            makeReport(), takenAt: telemetry.takenAt, request: pendingRequest, isHandedOver: isHandedOver
+        )
     }
 
     private func makeReport() -> StatusReport {
         let authority = authority()
+        let now = clock.now()
         return StatusReport(
             source: configuration.source,
             phase: phase(),
@@ -15,9 +18,13 @@ extension ControlService {
             host: configuration.host,
             hottest: telemetry.hottest,
             groups: telemetry.groups,
+            coverage: telemetry.coverage,
             fans: telemetry.fans.map { state in
                 let held = heldFans.first { $0.verifier.fan.id == state.id }
-                return StatusReport.Fan(state: state, commandedRPM: held?.verifier.commandedRPM, verdict: held?.verdict)
+                return StatusReport.Fan(
+                    state: state, commandedRPM: held?.verifier.commandedRPM, verdict: held?.verdict,
+                    quietCeiling: quietCeiling
+                )
             },
             thermalPressure: conditions.pressure,
             powerSource: conditions.power,
@@ -27,7 +34,7 @@ extension ControlService {
                     effectiveTarget: heldFans.isEmpty ? nil : lastDecision?.effectiveTarget,
                     style: session.policy.style,
                     runsOnBattery: session.policy.runsOnBattery,
-                    secondsRemaining: session.endsAt.map { max(0, $0.since(clock.now()).inSeconds.rounded()) }
+                    secondsRemaining: session.endsAt.map { $0.since(now).inSeconds }
                 )
             },
             controlBlockers: blockers().map(StatusReport.Message.init),
@@ -37,8 +44,22 @@ extension ControlService {
                     isFault: $0.reason.isFault,
                     isConfirmed: $0.isConfirmed
                 )
-            }
+            },
+            transitions: transitions.map {
+                StatusReport.Transition(
+                    id: $0.id, kind: $0.kind, reason: $0.reason, secondsAgo: now.since($0.at).inSeconds
+                )
+            },
+            // A process that only monitors has no session to offer.
+            epoch: writer == nil ? nil : epoch
         )
+    }
+
+    /// Nil without a quiet session and while maximum cooling overrides it.
+    private var quietCeiling: Double? {
+        guard session?.policy.style == .quiet, lastDecision?.isProtective != true else { return nil }
+        // What macOS does at the next takeover is not known yet, so this is the usual limit until then.
+        return isHolding ? engine.quietCeiling : configuration.tuning.quietCeiling
     }
 
     private var heldFans: [HeldFan] {
@@ -58,7 +79,7 @@ extension ControlService {
     }
 
     /// Judged from the modes just read. "macOS" is claimed only when every fan says so.
-    private func authority() -> StatusReport.Authority {
+    func authority() -> StatusReport.Authority {
         switch control {
         case .holding: return .windlet
         case .returning: return .returning
@@ -73,7 +94,7 @@ extension ControlService {
         }
         guard !telemetry.fans.isEmpty, !isIncomplete else { return .unknown }
         if telemetry.fans.contains(where: { $0.mode == .forced }) { return .otherController }
-        return telemetry.fans.allSatisfy { $0.mode == .automatic } ? .macOS : .unknown
+        return telemetry.fans.allSatisfy(\.mode.belongsToMacOS) ? .macOS : .unknown
     }
 
     private func message(authority: StatusReport.Authority) -> StatusReport.Message {
@@ -87,14 +108,26 @@ extension ControlService {
         }
         if let lastDecision { return StatusReport.Message(lastDecision.reason) }
         if isAsleep { return StatusReport.Message(code: "asleep", text: "Paused for sleep.") }
+        if session?.isOwnerPresent == false {
+            return StatusReport.Message(
+                code: "waiting-for-app", text: "The Mac just woke up. Adaptive waits until the app reports back."
+            )
+        }
         switch authority {
         case .macOS:
             return StatusReport.Message(code: "system", text: "macOS controls the fans.")
         case .otherController:
             return StatusReport.Message(DecisionReason.otherController)
         default:
-            let problem = telemetry.problems.first?.summary ?? "The fans could not be read."
-            return StatusReport.Message(code: "unavailable", text: problem)
+            if let problem = telemetry.problems.first {
+                return StatusReport.Message(code: "unavailable", text: problem.summary)
+            }
+            for fan in telemetry.fans {
+                if case .unrecognized(let value) = fan.mode {
+                    return StatusReport.Message(DecisionReason.uncertainFanMode(fan.id, value))
+                }
+            }
+            return StatusReport.Message(code: "unavailable", text: "The fans could not be read.")
         }
     }
 }

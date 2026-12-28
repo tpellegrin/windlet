@@ -10,6 +10,7 @@ public final class StatusBoard: Sendable {
         var takenAt: MonotonicInstant?
         var publishedAt: MonotonicInstant
         var request: ControlService.PendingRequest?
+        var isHandedOver = true
     }
 
     /// Older than this, the last known state is no longer presented as the current one.
@@ -23,16 +24,34 @@ public final class StatusBoard: Sendable {
         entry = OSAllocatedUnfairLock(initialState: Entry(report: initial, takenAt: nil, publishedAt: clock.now()))
     }
 
-    func publish(_ report: StatusReport, takenAt: MonotonicInstant?, request: ControlService.PendingRequest?) {
+    func publish(
+        _ report: StatusReport,
+        takenAt: MonotonicInstant?,
+        request: ControlService.PendingRequest?,
+        isHandedOver: Bool
+    ) {
         let now = clock.now()
-        entry.withLock { $0 = Entry(report: report, takenAt: takenAt, publishedAt: now, request: request) }
+        entry.withLock {
+            $0 = Entry(
+                report: report, takenAt: takenAt, publishedAt: now, request: request, isHandedOver: isHandedOver
+            )
+        }
     }
 
-    /// The answer to a status request. The app also learns about a request waiting for it.
+    /// True when Windlet had nothing left to return at the last report.
+    var isHandedOver: Bool { entry.withLock { $0.isHandedOver } }
+
+    /// The answer to a status request. The app also learns about a request waiting for it, and what it
+    /// needs to start or renew a session.
     public func reply(to peer: Peer) -> ServiceReply {
+        var report = report()
+        guard peer.role == .app else {
+            report.epoch = nil
+            return .status(report, request: nil)
+        }
         let pending = entry.withLock { $0.request }
-        let isForPeer = peer.role == .app && pending?.user == peer.user && pending?.outcome == .waiting
-        return .status(report(), request: isForPeer ? pending?.request : nil)
+        let isForPeer = pending?.requester.user == peer.user && pending?.outcome == .waiting
+        return .status(report, request: isForPeer ? pending?.request : nil)
     }
 
     public func report() -> StatusReport {
@@ -41,6 +60,10 @@ public final class StatusBoard: Sendable {
         var report = current.report
         report.ageInSeconds = current.takenAt.map { max(0, now.since($0).inSeconds) }
         let silence = now.since(current.publishedAt)
+        for index in report.transitions.indices { report.transitions[index].secondsAgo += silence.inSeconds }
+        if let remaining = report.session?.secondsRemaining {
+            report.session?.secondsRemaining = max(0, (remaining - silence.inSeconds).rounded())
+        }
         if silence > Self.staleAfter {
             report.phase = .unavailable
             report.authority = .unknown

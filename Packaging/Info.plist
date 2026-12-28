@@ -42,5 +42,8 @@
 	<false/>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
+	<!-- The code this app was built from. Diagnostics and recordings name it. -->
+	<key>WindletRevision</key>
+	<string>@REVISION@</string>
 </dict>
 </plist>

@@ -12,6 +12,22 @@ public struct GroupReading: Hashable, Codable, Sendable {
     }
 }
 
+/// How many of the required sensors gave a usable reading.
+public struct SensorCoverage: Hashable, Codable, Sendable {
+    public let usable: Int
+    public let required: Int
+
+    public init(usable: Int, required: Int) {
+        self.usable = usable
+        self.required = required
+    }
+
+    public var isComplete: Bool { usable == required }
+
+    /// "13 of 14 sensors"
+    public var summary: String { "\(usable) of \(required) sensors" }
+}
+
 /// One fan's validated state.
 public struct FanState: Hashable, Sendable {
     public let id: FanID
@@ -57,13 +73,23 @@ public enum TelemetryProblem: Hashable, Sendable {
         }
     }
 
+    /// The hottest sensor may be the one that is missing.
+    var concernsSensors: Bool {
+        switch self {
+        case .lostGroup, .missingSensors, .implausible, .frozen, .unknownSensors: true
+        case .readFailed, .outdated, .late, .outOfOrder, .fanUnreadable, .fanCountChanged: false
+        }
+    }
+
     public var summary: String {
         switch self {
         case .readFailed(let failure): "The sensors could not be read: \(failure.summary)."
         case .outdated: "The latest reading is too old."
         case .late: "Reading the sensors took too long."
         case .outOfOrder: "A reading arrived out of order."
-        case .lostGroup(let group): "All \(group.title) temperature sensors are missing."
+        case .lostGroup(let group):
+            "All \(group.title) temperature sensors are missing."
+                + (group == .gpu ? " That also happens while the GPU is switched off." : "")
         case .missingSensors(let keys): "Missing sensors: \(keys.joined(separator: ", "))."
         case .implausible(let keys): "Implausible readings from \(keys.joined(separator: ", "))."
         case .frozen(let keys): "Readings stopped changing: \(keys.joined(separator: ", "))."
@@ -79,17 +105,21 @@ public struct TelemetryAssessment: Hashable, Sendable {
     public let takenAt: MonotonicInstant?
     /// Valid group readings, for display even when the sample is incomplete.
     public let groups: [GroupReading]
+    /// Nil if no sensor could be asked.
+    public let coverage: SensorCoverage?
     public let fans: [FanState]
     public let problems: [TelemetryProblem]
 
     public init(
         takenAt: MonotonicInstant?,
         groups: [GroupReading] = [],
+        coverage: SensorCoverage? = nil,
         fans: [FanState] = [],
         problems: [TelemetryProblem] = []
     ) {
         self.takenAt = takenAt
         self.groups = groups
+        self.coverage = coverage
         self.fans = fans
         self.problems = problems
     }
@@ -97,18 +127,35 @@ public struct TelemetryAssessment: Hashable, Sendable {
     /// True only when every required sensor and every fan was read, on time, with credible values.
     public var isComplete: Bool { problems.isEmpty }
 
-    /// Nil unless every group has a reading. The hottest of an incomplete set means nothing, and
-    /// showing it would make a lost sensor look like a cool Mac.
+    /// Nil unless every required sensor has a usable reading. One missing sensor is enough: if it was
+    /// the hottest, the highest of the others would look like a Mac that is cooling down.
     public var hottest: GroupReading? {
-        guard groups.count == SensorGroup.allCases.count else { return nil }
+        guard groups.count == SensorGroup.allCases.count, !problems.contains(where: \.concernsSensors) else {
+            return nil
+        }
         return groups.max { $0.celsius < $1.celsius }
+    }
+
+    /// The same readings, with fan modes that were read more recently.
+    public func updating(modes: [FanID: FanMode]) -> TelemetryAssessment {
+        TelemetryAssessment(
+            takenAt: takenAt, groups: groups, coverage: coverage,
+            fans: fans.map { fan in
+                guard let mode = modes[fan.id] else { return fan }
+                return FanState(
+                    id: fan.id, limits: fan.limits, mode: mode, actualRPM: fan.actualRPM, targetRPM: fan.targetRPM
+                )
+            },
+            problems: problems
+        )
     }
 }
 
 /// Turns raw samples into verdicts. Keeps just enough history to notice values that stopped moving.
 public struct TelemetryAssessor: Sendable {
     public struct Limits: Sendable {
-        /// Exclusive bounds. Unpowered blocks read 0 or about 8 °C on the reference Mac.
+        /// Exclusive bounds. On the reference Mac unpowered blocks read 0 or about 8 °C, and all sensors of
+        /// a GPU that is switched off read 9.2 °C.
         public var lowestCredible = 10.0
         public var highestCredible = 120.0
         public var maximumAge: Duration = .seconds(3)
@@ -133,6 +180,9 @@ public struct TelemetryAssessor: Sendable {
     public init(limits: Limits = Limits()) {
         self.limits = limits
     }
+
+    /// A sample that takes longer than this is discarded, so there is no point in finishing it.
+    public var maximumReadTime: Duration { limits.maximumReadTime }
 
     /// Forget history after wake, rediscovery or any other break in continuity.
     public mutating func reset() {
@@ -160,9 +210,11 @@ public struct TelemetryAssessor: Sendable {
             problems.append(.fanCountChanged(expected: inventory.fans.count, found: sample.reportedFanCount))
         }
 
-        let groups = assessSensors(sample, inventory: inventory, problems: &problems)
+        let (groups, coverage) = assessSensors(sample, inventory: inventory, problems: &problems)
         let fans = assessFans(sample, inventory: inventory, problems: &problems)
-        return TelemetryAssessment(takenAt: sample.startedAt, groups: groups, fans: fans, problems: problems)
+        return TelemetryAssessment(
+            takenAt: sample.startedAt, groups: groups, coverage: coverage, fans: fans, problems: problems
+        )
     }
 
     private func timingProblem(_ sample: HardwareSample, now: MonotonicInstant) -> TelemetryProblem? {
@@ -177,10 +229,10 @@ public struct TelemetryAssessor: Sendable {
         _ sample: HardwareSample,
         inventory: HardwareInventory,
         problems: inout [TelemetryProblem]
-    ) -> [GroupReading] {
-        guard inventory.profile != nil, !inventory.sensors.isEmpty else {
+    ) -> (groups: [GroupReading], coverage: SensorCoverage?) {
+        guard let profile = inventory.profile, !inventory.sensors.isEmpty else {
             problems.append(.unknownSensors)
-            return []
+            return ([], nil)
         }
 
         let readings = Dictionary(sample.sensors.map { ($0.sensor, $0.celsius) }, uniquingKeysWith: { first, _ in first })
@@ -218,7 +270,13 @@ public struct TelemetryAssessor: Sendable {
         if !missingKeys.isEmpty { problems.append(.missingSensors(missingKeys)) }
         if !implausible.isEmpty { problems.append(.implausible(implausible)) }
         if !frozen.isEmpty { problems.append(.frozen(frozen)) }
-        return valid.values.sorted { $0.group < $1.group }
+        // Every required sensor ends up in exactly one of these lists, or is usable.
+        let unusable = missing.count + implausible.count + frozen.count
+        let required = profile.requiredSensors.count
+        return (
+            valid.values.sorted { $0.group < $1.group },
+            SensorCoverage(usable: max(0, required - unusable), required: required)
+        )
     }
 
     private mutating func isFrozen(_ key: String, _ value: Double, at instant: MonotonicInstant) -> Bool {

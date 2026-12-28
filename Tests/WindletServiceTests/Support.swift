@@ -36,6 +36,20 @@ extension SimulatedSession {
         return isDone ? (elapsed - start).inSeconds : nil
     }
 
+    /// Stops right after the next control cycle.
+    func runToNextCycle() async {
+        guard let due = await service.dueAt?.offset else { return }
+        await run(for: due - mac.elapsed)
+    }
+
+    /// What an app reads in its report and has to quote to start or renew a session.
+    var epoch: UInt64? {
+        get async {
+            guard case .status(let report, _) = await send(.status) else { return nil }
+            return report.epoch
+        }
+    }
+
     var releaseReasons: [ReleaseReason] {
         events.compactMap { if case .releasing(let reason) = $0.event { reason } else { nil } }
     }

@@ -1,4 +1,5 @@
 import SwiftUI
+import WindletClient
 import WindletCore
 
 /// Preferences for Adaptive. Changing them never starts or ends a session.
@@ -23,9 +24,6 @@ struct AdaptiveSettingsView: View {
             .accessibilityValue(model.policy.targetCelsius.degreesText)
             .help("What Adaptive aims for while it has the fans. A preference, not a guaranteed limit.")
             DisclosureGroup("Options", isExpanded: $showsOptions) { options.padding(.top, 6) }
-            if let remaining = model.report.session?.secondsRemaining {
-                Text("Ends in \(Duration.seconds(remaining).shortText).").font(.caption).foregroundStyle(.secondary)
-            }
         }
         .controlSize(.small)
     }
@@ -34,11 +32,21 @@ struct AdaptiveSettingsView: View {
         model.report.phase == .protecting && model.report.session?.effectiveTarget == nil
     }
 
+    /// With real speeds, because a share of the usable range is not a share of the maximum speed.
+    nonisolated static func explainQuiet(_ fans: [StatusReport.Fan]) -> String {
+        let limits = fans.compactMap { fan in fan.usualQuietLimitRPM.map { "\($0.rpmText) for \(fan.name)" } }
+        let limit = limits.isEmpty ? "60 % of each fan's range" : limits.joined(separator: " and ")
+        return "Speeds up more slowly, normally to at most \(limit), or to what macOS already used if that is more. "
+            + "Maximum cooling ignores this."
+    }
+
     private var options: some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(isOn: Binding(get: { model.policy.style == .quiet }, set: { model.setQuiet($0) })) {
                 Text("Quiet")
-                Text("Slower changes and at most 60 % speed, except for maximum cooling").foregroundStyle(.secondary)
+                Text(Self.explainQuiet(model.report.fans))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Toggle("Also on battery power", isOn: Binding(
                 get: { model.policy.runsOnBattery },

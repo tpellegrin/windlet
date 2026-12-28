@@ -91,10 +91,9 @@ public struct FanVerifier: Sendable {
         switch state.mode {
         case .unrecognized(let value):
             return .failed(.modeUnrecognized(value))
-        case .automatic where isEngaged:
+        case .automatic, .system:
             // One reading is enough. If it is real, writing again would be fighting the owner.
-            return .failed(.controlReclaimed)
-        case .automatic:
+            if isEngaged { return .failed(.controlReclaimed) }
             return modeTrouble.note(at: now) ? .failed(.modeNotAccepted) : .suspect(.modeNotAccepted)
         case .forced:
             isEngaged = true

@@ -39,6 +39,7 @@ struct ModelView: View {
     }
 
     @ViewBuilder private var overview: some View {
+        ChangesView(presentation: model.presentation)
         if model.report.phase != .unavailable {
             ReadingsView(report: model.report)
             HistoryView(history: model.history, now: model.now, report: model.report)
@@ -91,6 +92,23 @@ private struct StateHeader: View {
     }
 }
 
+/// What happens next by itself, and what happened last.
+private struct ChangesView: View {
+    let presentation: Presentation
+
+    var body: some View {
+        if presentation.timeLimit != nil || presentation.lastChange != nil {
+            VStack(alignment: .leading, spacing: 3) {
+                if let text = presentation.timeLimit { Label(text, systemImage: "timer") }
+                if let text = presentation.lastChange { Label(text, systemImage: "clock") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 private struct SimulationBanner: View {
     var body: some View {
         Label {
@@ -135,12 +153,12 @@ private struct FooterView: View {
         HStack {
             if model.canReturn {
                 Button { Task { await model.returnToSystem() } } label: {
-                    Text(presentation.tone == .fault ? "Try Again" : "Return to System").frame(maxWidth: .infinity)
+                    Text(presentation.returnTitle).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("r")
-                .help("Give the fans back to macOS (⌘R)")
-                .accessibilityHint("Gives the fans back to macOS")
+                .help("End Adaptive and leave the fans to macOS (⌘R)")
+                .accessibilityHint("Ends Adaptive and leaves the fans to macOS")
             } else if screen == .overview {
                 action.frame(maxWidth: .infinity)
             } else {

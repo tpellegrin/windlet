@@ -11,6 +11,9 @@
 # --sign names a certificate in your keychain. This script never handles its private key.
 # --output is a folder, build/<kind> by default.
 #
+# The app names the revision it was built from. A build that can control fans has to come from a
+# committed one, so that everybody can tell later which code was tried.
+#
 # Nothing is installed, registered or uploaded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -51,8 +54,13 @@ fi
 [[ $identifier =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || fail "\"$identifier\" is not a bundle identifier"
 version=$(sed -n 's/.*static let current = "\([0-9.]*\)".*/\1/p' Sources/WindletCore/Version.swift)
 [ -n "$version" ] || fail "no version in Sources/WindletCore/Version.swift"
+revision=$(git rev-parse --short=12 HEAD 2> /dev/null) || revision=unknown
+[ -z "$(git status --porcelain 2> /dev/null)" ] || revision+=+changes
+if [ "$kind" != development ] && ! [[ $revision =~ ^[0-9a-f]+$ ]]; then
+    fail "a $kind build has to come from a committed revision; this folder is at $revision"
+fi
 
-echo "Building Windlet $version ($kind)"
+echo "Building Windlet $version ($kind) from $revision"
 build=(swift build -c release --arch arm64 --scratch-path ".build/package-$kind" ${flags[@]+"${flags[@]}"})
 "${build[@]}"
 products=$("${build[@]}" --show-bin-path)
@@ -66,7 +74,10 @@ cp "$products/windletd" "$app/Contents/MacOS/windletd"
 cp "$products/windlet" "$app/Contents/Helpers/windlet"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 
-fill() { sed -e "s/@IDENTIFIER@/$identifier/g" -e "s/@VERSION@/$version/g" "$1" > "$2" && plutil -lint -s "$2"; }
+fill() {
+    sed -e "s/@IDENTIFIER@/$identifier/g" -e "s/@VERSION@/$version/g" -e "s/@REVISION@/$revision/g" "$1" > "$2"
+    plutil -lint -s "$2"
+}
 fill Packaging/Info.plist "$app/Contents/Info.plist"
 fill Packaging/service.plist "$app/Contents/Library/LaunchDaemons/$identifier.service.plist"
 
@@ -99,5 +110,5 @@ echo "Created $app"
 case "$kind" in
     development) echo "Open it, or run $app/Contents/Helpers/windlet" ;;
     supervised) echo "Follow docs/validation.md before you use it" ;;
-    release) echo "Notarize and staple it before anyone else gets it; see docs/validation.md" ;;
+    release) echo "Nobody else can use it before it is notarized; see docs/release.md" ;;
 esac

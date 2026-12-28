@@ -47,7 +47,18 @@ public final class XPCServiceClient: ServiceClient {
     }
 
     public func send(_ command: ServiceCommand) async throws(ServiceConnectionFailure) -> ServiceReply {
-        guard let payload = ServiceProtocol.encode(ServiceRequest(command)) else { throw .invalidReply }
+        let reply = try await send(ServiceRequest(command))
+        guard case .rejected(.incompatibleVersion(let expected, _)) = reply else { return reply }
+        // The service of another version still runs, for example right after an update. It gives the
+        // fans back when asked in its own words. For the rest it has to be replaced, which macOS does
+        // once nobody is connected to it any more.
+        defer { disconnect() }
+        guard case .release = command else { return reply }
+        return try await send(ServiceRequest(command, protocolVersion: expected))
+    }
+
+    private func send(_ request: ServiceRequest) async throws(ServiceConnectionFailure) -> ServiceReply {
+        guard let payload = ServiceProtocol.encode(request) else { throw .invalidReply }
         let connection = activeConnection()
         let answer = OneAnswer()
 

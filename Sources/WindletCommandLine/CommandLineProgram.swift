@@ -13,9 +13,9 @@ public enum ExitCode: Int32, Sendable {
     case usage = 2
     /// Fan control does not exist in this build or on this Mac.
     case notAvailable = 3
-    /// The app or the fan service did not do what was asked.
+    /// The app or the fan service refused, or did not do what was asked.
     case notDone = 4
-    /// It is not confirmed that macOS has the fans.
+    /// It is not confirmed that Adaptive has ended and that macOS has the fans.
     case notWithSystem = 5
 }
 
@@ -24,12 +24,20 @@ public struct CommandLineProgram: Sendable {
     public struct Environment: Sendable {
         public var print: @Sendable (String) -> Void
         public var printError: @Sendable (String) -> Void
-        /// Reads this Mac once, without being able to change it.
+        /// Reads this Mac without being able to change it. The same monitor every time, because it
+        /// notices some problems only by comparing readings.
         public var monitor: @Sendable () async -> StatusReport
         /// The connection to the fan service, if this build can have one.
         public var service: (any ServiceClient)?
         public var diagnose: @Sendable () async -> Diagnosis
         public var pause: @Sendable (Duration) async -> Void
+        /// Time since some moment in the past, including the time the Mac slept.
+        public var uptime: @Sendable () -> Duration
+        public var date: @Sendable () -> Date
+        /// Running programs whose name suggests that they control fans.
+        public var fanTools: @Sendable () -> [String]
+        /// The text of a file.
+        public var contents: @Sendable (String) throws -> String
 
         public init(
             print: @escaping @Sendable (String) -> Void,
@@ -37,7 +45,13 @@ public struct CommandLineProgram: Sendable {
             monitor: @escaping @Sendable () async -> StatusReport,
             service: (any ServiceClient)?,
             diagnose: @escaping @Sendable () async -> Diagnosis,
-            pause: @escaping @Sendable (Duration) async -> Void
+            pause: @escaping @Sendable (Duration) async -> Void,
+            uptime: @escaping @Sendable () -> Duration,
+            date: @escaping @Sendable () -> Date = { Date() },
+            fanTools: @escaping @Sendable () -> [String] = { [] },
+            contents: @escaping @Sendable (String) throws -> String = {
+                try String(contentsOfFile: $0, encoding: .utf8)
+            }
         ) {
             self.print = print
             self.printError = printError
@@ -45,27 +59,34 @@ public struct CommandLineProgram: Sendable {
             self.service = service
             self.diagnose = diagnose
             self.pause = pause
+            self.uptime = uptime
+            self.date = date
+            self.fanTools = fanTools
+            self.contents = contents
         }
 
         public static func standard() -> Environment {
             let connection = XPCServiceClient.forThisProgram(.commandLine)
+            let monitor = ReadOnlyMonitor()
+            let origin = ContinuousClock.now
             return Environment(
-                print: { Swift.print($0) },
-                printError: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
-                monitor: {
-                    let monitor = ReadOnlyMonitor.makeService()
-                    await monitor.start()
-                    await monitor.tick()
-                    return monitor.board.report()
+                print: {
+                    Swift.print($0)
+                    // In a file nothing may wait for the next line: someone may stop the program before.
+                    fflush(nil)
                 },
+                printError: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
+                monitor: { await monitor.read() },
                 service: connection,
                 diagnose: { await Diagnosis.examine(connection: connection) },
-                pause: { try? await Task.sleep(for: $0) }
+                pause: { try? await Task.sleep(for: $0) },
+                uptime: { origin.duration(to: .now) },
+                fanTools: { ReadOnlyMonitor.possibleFanTools() }
             )
         }
     }
 
-    private let environment: Environment
+    let environment: Environment
 
     public init(environment: Environment) {
         self.environment = environment
@@ -99,6 +120,10 @@ public struct CommandLineProgram: Sendable {
             return await adaptive(policy, timeLimit: timeLimit)
         case .system:
             return await system()
+        case .record(let label, let seconds):
+            return await record(label: label, seconds: seconds)
+        case .summary(let files):
+            return summarize(files)
         }
     }
 
@@ -110,23 +135,26 @@ public struct CommandLineProgram: Sendable {
           status                Show temperatures, fan speeds and who controls the fans
           doctor                Check this Mac and this build
           simulate [scenario]   Run the real controller on a simulated Mac
+          record                Print readings every 2 seconds, as one JSON record per line
+          summary <file> ...    Sum up what “record” wrote
           adaptive              Ask the Windlet app to start an Adaptive session
           system                Give the fans back to macOS
 
         Options:
           status, doctor        --json
           simulate              --list, --seed <number>, --json
+          record                --for <time>, --label <text>
           adaptive              --target <60 to 85>, --for <time>, --quiet, --battery
 
-        A time looks like 90m, 2h or 1h30m. status, doctor and simulate never change anything.
+        A time looks like 90m, 2h or 1h30m. Only adaptive and system ever change anything.
 
         Exit codes:
           0  done
           1  the fans or sensors could not be read, or doctor found a problem
           2  wrong usage
           3  fan control is not available in this build or on this Mac
-          4  the Windlet app or its fan service did not do what was asked
-          5  it is not confirmed that macOS has the fans
+          4  the Windlet app or its fan service refused, or did not do what was asked
+          5  it is not confirmed that Adaptive has ended and macOS has the fans
         """
 
     // MARK: - Reading
@@ -185,6 +213,13 @@ public struct CommandLineProgram: Sendable {
                     return .success
                 case .requestOutcome(.declined): return refuse(["The Windlet app declined."], as: .notDone)
                 case .requestOutcome(.expired): return refuse(["The Windlet app did not answer."], as: .notDone)
+                case .requestOutcome(.cancelled):
+                    return refuse(
+                        ["The request was cancelled, because something else came first: a return to System, another "
+                            + "session, a different user or sleep."],
+                        as: .notDone
+                    )
+                case .requestOutcome(.refused(let rejection)): return refuse([rejection.summary], as: .notDone)
                 default: return refuse(["The request was lost."], as: .notDone)
                 }
             }
@@ -199,29 +234,60 @@ public struct CommandLineProgram: Sendable {
         return refuse(blockers + ["To see how it would behave, run “windlet simulate”."], as: .notAvailable)
     }
 
-    /// Reports success only once the fans themselves say that macOS has them.
+    /// Reports success only once the service has ended Adaptive and the fans themselves say that macOS
+    /// has them. Either one alone is not enough: fans in automatic mode can be taken over a moment
+    /// later by a session that nobody ended.
     private func system() async -> ExitCode {
-        if let service = environment.service {
-            do {
-                if case .rejected(let rejection) = try await service.send(.release(quitting: false)) {
-                    return refuse([rejection.summary], as: .notDone)
-                }
-                for _ in 0..<80 {
-                    guard case .status(let report, _) = try await service.send(.status) else { break }
+        // Without a service nothing of Windlet could have taken them, so reading them is all there is.
+        guard let service = environment.service else { return conclude(await environment.monitor()) }
+        var isAcknowledged = false
+        do {
+            for _ in 0..<80 {
+                switch try await service.send(isAcknowledged ? .status : .release(quitting: false)) {
+                case .status(let report, _):
+                    isAcknowledged = true
                     if report.authority != .returning { return conclude(report) }
-                    await environment.pause(.milliseconds(250))
+                case .rejected(let rejection) where !isAcknowledged:
+                    return refuse([rejection.summary], as: .notDone)
+                case .rejected(let rejection):
+                    return await explainMissingConfirmation(.refused(rejection), isAcknowledged: true)
+                default:
+                    return await explainMissingConfirmation(.invalidReply, isAcknowledged: isAcknowledged)
                 }
-            } catch {
-                environment.printError("\(error.summary) Reading the fans directly instead.")
+                await environment.pause(.milliseconds(250))
             }
+            return refuse(["The fans did not get back to macOS in time.", StatusReport.unconfirmedAdvice], as: .notWithSystem)
+        } catch {
+            return await explainMissingConfirmation(error, isAcknowledged: isAcknowledged)
         }
-        return conclude(await environment.monitor())
+    }
+
+    /// The service has the last word on its sessions. What the fans do right now is worth knowing, but
+    /// it does not replace that.
+    private func explainMissingConfirmation(
+        _ failure: ServiceConnectionFailure, isAcknowledged: Bool
+    ) async -> ExitCode {
+        let seen = await environment.monitor()
+        return refuse(
+            [
+                failure.summary,
+                isAcknowledged
+                    ? "It had accepted the request, but the return of the fans is not confirmed."
+                    : "So it is not confirmed that Adaptive has ended.",
+                "Right now: \(seen.authorityText)",
+                StatusReport.unconfirmedAdvice,
+            ],
+            as: .notWithSystem
+        )
     }
 
     private func conclude(_ report: StatusReport) -> ExitCode {
         switch report.authority {
+        case .macOS where report.session != nil:
+            return refuse(["Adaptive ended, but someone has started it again since."], as: .notDone)
         case .macOS:
-            environment.print("macOS controls the fans, confirmed by reading \(report.fans.count == 2 ? "both" : "them").")
+            let end = report.source == .directReadOnly ? "" : "Adaptive is off. "
+            environment.print("\(end)macOS controls the fans, confirmed by reading \(report.fans.count == 2 ? "both" : "them").")
             return .success
         case .otherController:
             return refuse([report.authorityText, "Windlet does not have them. Quit that app to return them."], as: .notWithSystem)
@@ -232,7 +298,7 @@ public struct CommandLineProgram: Sendable {
         }
     }
 
-    private func refuse(_ sentences: [String], as code: ExitCode) -> ExitCode {
+    func refuse(_ sentences: [String], as code: ExitCode) -> ExitCode {
         environment.printError(sentences.joined(separator: " "))
         return code
     }

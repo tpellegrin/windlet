@@ -103,7 +103,8 @@ public struct AdaptiveTuning: Sendable {
     /// instead of a rise and a fall each.
     public var holdAfterRise: Duration = .seconds(20)
 
-    /// Take over after this much sustained time above target plus margin.
+    /// Take over once the filtered temperature has been at least this far above target for this
+    /// long, without a break.
     public var entryMargin = 3.0
     public var entryDwell: Duration = .seconds(20)
     public var extremeEntryDwell: Duration = .seconds(4)
@@ -148,13 +149,18 @@ public struct AdaptiveEngine: Sendable {
 
     private let tuning: AdaptiveTuning
     private var controller: DemandController
-    private var filtered: Double?
+    /// The hottest reading with short spikes smoothed out. The ordinary wait looks at this.
+    private(set) var filtered: Double?
     private var lastDecision: MonotonicInstant?
     private var lastPolicy: AdaptivePolicy?
     private var lastPower: PowerSource?
     private var telemetryTrouble = Persistence()
     private var protection: Protection?
 
+    /// Since when the filtered temperature has been at or above the starting point, without a break.
+    private var hotSince: MonotonicInstant?
+    /// Since when it has been hot, or in danger, without falling below the target. Only the short wait
+    /// of an emergency counts from here, so a dip on the way there does not delay protection.
     private var warmSince: MonotonicInstant?
     private var coolSince: MonotonicInstant?
     private var idleSince: MonotonicInstant?
@@ -171,6 +177,10 @@ public struct AdaptiveEngine: Sendable {
         self.tuning = tuning
         controller = DemandController(gains: tuning.gains)
     }
+
+    /// The most demand Quiet uses in ordinary operation, as a share of each fan's range. Higher than
+    /// usual if macOS was already cooling harder when Windlet took over.
+    public var quietCeiling: Double { max(tuning.quietCeiling, demandAtTakeover) }
 
     /// Forgets everything learned from past samples, for example after wake.
     public mutating func reset() {
@@ -220,9 +230,10 @@ public struct AdaptiveEngine: Sendable {
             forgetTrends()
             return stay(.incompleteTelemetry(.unknownSensors))
         }
-        for fan in input.telemetry.fans where fan.mode != .automatic {
+        for fan in input.telemetry.fans where !fan.mode.belongsToMacOS {
             forgetTrends()
-            return stay(fan.mode == .forced ? .otherController : .uncertainFanMode)
+            guard case .unrecognized(let value) = fan.mode else { return stay(.otherController) }
+            return stay(.uncertainFanMode(fan.id, value))
         }
         guard input.policy.runsOnBattery || input.power == .adapter else {
             forgetTrends()
@@ -233,18 +244,22 @@ public struct AdaptiveEngine: Sendable {
         // Taking over is a multi-step operation. It is not started in the middle of an emergency
         // that macOS is already handling.
         guard input.pressure < .critical else {
+            hotSince = nil
             warmSince = nil
             return stay(.criticalPressure)
         }
 
         let start = input.policy.targetCelsius + tuning.entryMargin
         let trigger = protectiveTrigger(input, hottest: hottest)
-        if temperature >= start || trigger != nil {
+        let isHot = temperature >= start
+        // One look below the starting point begins the ordinary wait anew.
+        hotSince = isHot ? hotSince ?? input.now : nil
+        if isHot || trigger != nil {
             warmSince = warmSince ?? input.now
         } else if temperature < input.policy.targetCelsius {
             warmSince = nil
         }
-        guard let warmSince, temperature >= start || trigger != nil else {
+        guard let since = trigger == nil ? hotSince : warmSince else {
             return stay(.belowTarget(startsAt: start))
         }
 
@@ -253,7 +268,7 @@ public struct AdaptiveEngine: Sendable {
             if remaining > .zero { return stay(.pausedAfterCooldown(remaining: remaining)) }
         }
         let dwell = trigger == nil ? tuning.entryDwell : tuning.extremeEntryDwell
-        let remaining = dwell - input.now.since(warmSince)
+        let remaining = dwell - input.now.since(since)
         if remaining > .zero { return stay(.waitingForSustainedHeat(remaining: remaining)) }
 
         return takeOver(input, temperature: temperature, trigger: trigger)
@@ -266,6 +281,7 @@ public struct AdaptiveEngine: Sendable {
     ) -> Decision {
         let returnedSoon = cooledDownAt.map { input.now.since($0) < tuning.reentryWindow } ?? false
         backoff = returnedSoon ? min(backoff * 2, tuning.maximumBackoff) : 1
+        hotSince = nil
         warmSince = nil
         coolSince = nil
         idleSince = nil
@@ -351,7 +367,7 @@ public struct AdaptiveEngine: Sendable {
         let target = input.policy.targetCelsius
         let error = temperature - target
         let isQuiet = input.policy.style == .quiet
-        let ceiling = isQuiet ? max(tuning.quietCeiling, demandAtTakeover) : 1
+        let ceiling = isQuiet ? quietCeiling : 1
 
         if lastPolicy != input.policy || lastPower != input.power {
             controller.start(atDemand: controller.demand, error: error)
@@ -518,6 +534,7 @@ public struct AdaptiveEngine: Sendable {
 
     private mutating func forgetTrends() {
         filtered = nil
+        hotSince = nil
         warmSince = nil
         coolSince = nil
         idleSince = nil

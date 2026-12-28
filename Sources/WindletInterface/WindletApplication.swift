@@ -47,7 +47,10 @@ public final class WindletApplication: NSObject, NSApplicationDelegate {
     /// Quitting, logging out and shutting down all pass through here, and all of them wait until
     /// the fans say that macOS has them.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard shell.model.canReturn else { return .terminateNow }
+        guard shell.model.canReturn else {
+            shell.model.savePendingSettings()
+            return .terminateNow
+        }
         Task {
             let isConfirmed = await shell.model.prepareToQuit()
             let quits = if isConfirmed { true } else { await askWhetherToQuitAnyway() }
@@ -58,13 +61,18 @@ public final class WindletApplication: NSObject, NSApplicationDelegate {
     }
 
     private func askWhetherToQuitAnyway() async -> Bool {
+        let isStopUnanswered = shell.model.isStopUnanswered
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "macOS has not confirmed that it has the fans"
+        alert.messageText = isStopUnanswered
+            ? "The fan service has not confirmed that Adaptive is over"
+            : "macOS has not confirmed that it has the fans"
         alert.informativeText = shell.model.isSimulation
             ? "This is the simulation. No real fan is affected."
-            : "The fan service keeps trying for a few minutes after Windlet quits, but nobody would tell you the "
-                + "result. \(StatusReport.unconfirmedAdvice)"
+            : (isStopUnanswered
+                ? "A working service ends Adaptive within ten seconds after Windlet quits"
+                : "The fan service keeps trying for a few minutes after Windlet quits")
+                + ", but nobody would tell you the result. \(StatusReport.unconfirmedAdvice)"
         alert.addButton(withTitle: "Keep Windlet Open")
         alert.addButton(withTitle: "Quit Anyway")
         NSApplication.shared.activate(ignoringOtherApps: true)

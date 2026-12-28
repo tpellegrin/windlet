@@ -73,6 +73,9 @@ public enum ControlBlocker: Hashable, Sendable {
     case unexpectedFans(expected: Int, found: Int)
     case hardwareUnavailable(String)
     case legacyController
+    /// Without a warning before sleep, the fans could stay at a fixed speed while the Mac sleeps.
+    case noSleepWarning
+    case serviceStopping
     /// Everything else is in order, but the fan service is not set up or not approved.
     case serviceNotEnabled
 
@@ -86,6 +89,8 @@ public enum ControlBlocker: Hashable, Sendable {
         case .unexpectedFans: "unexpected-fans"
         case .hardwareUnavailable: "hardware-unavailable"
         case .legacyController: "legacy-controller"
+        case .noSleepWarning: "no-sleep-warning"
+        case .serviceStopping: "service-stopping"
         case .serviceNotEnabled: "service-not-enabled"
         }
     }
@@ -105,9 +110,15 @@ public enum ControlBlocker: Hashable, Sendable {
         case .unexpectedFans(let expected, let found):
             "Expected \(expected) fans but found \(found)."
         case .hardwareUnavailable(let detail):
-            "The fan hardware could not be read: \(detail)."
+            "The fan hardware could not be reached: \(detail)."
         case .legacyController:
             "The old macfan service is still running. Retire it first; see docs/migration.md."
+        case .noSleepWarning:
+            "macOS does not tell the fan service when the Mac goes to sleep, so the fans could not be "
+                + "returned in time. Quit Windlet, wait a minute and open it again. If that does not help, "
+                + "restart the Mac."
+        case .serviceStopping:
+            "The fan service is stopping."
         case .serviceNotEnabled:
             "The fan service is not set up. Open the Windlet app to set it up."
         }

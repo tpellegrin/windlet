@@ -56,7 +56,7 @@ import Testing
         #expect(metrics.takeovers <= 3, "one per hot phase, no flapping")
         #expect(metrics.takeovers == metrics.confirmedReturns)
         #expect(metrics.forcedSeconds < metrics.totalSeconds / 2)
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     @Test func hoursOfIdlingNeverTouchTheFans() async throws {

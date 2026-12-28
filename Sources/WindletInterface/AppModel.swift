@@ -45,6 +45,9 @@ final class AppModel: ObservableObject {
     /// Why something the person asked for did not happen, or what they should know.
     @Published private(set) var notice: String?
     @Published private(set) var isStarting = false
+    /// The service was asked to stop and did not answer. Until it has, Adaptive may still be on,
+    /// whatever the fans do at this moment.
+    @Published private(set) var isStopUnanswered = false
 
     let needsSupervision: Bool
     private let environment: Environment
@@ -59,6 +62,8 @@ final class AppModel: ObservableObject {
     private var lastAnsweredRequest: UUID?
     /// Counts returns to System, so that a session granted just before one is not kept.
     private var returns = 0
+    /// Quitting or removing the service. Nothing may start now.
+    private var isLeaving = false
     /// Answers can overtake each other. Only the one to the latest question counts.
     private var lastQuestion = 0
     private var lastAnswer = 0
@@ -88,6 +93,7 @@ final class AppModel: ObservableObject {
             report: report,
             setup: setupState,
             serviceFailure: serviceFailure,
+            isStopUnanswered: isStopUnanswered,
             isFromCommandLine: session?.origin == .commandLine,
             needsSupervision: needsSupervision
         )
@@ -97,7 +103,7 @@ final class AppModel: ObservableObject {
 
     /// Windlet has the fans, may have them, or is about to. Errs on the side of offering the way back.
     var canReturn: Bool {
-        if session != nil || report.session != nil { return true }
+        if session != nil || report.session != nil || isStopUnanswered { return true }
         switch report.authority {
         case .windlet, .returning, .unconfirmed: return true
         case .macOS: return false
@@ -145,21 +151,29 @@ final class AppModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        if isVisible || setupState == .awaitingApproval { setupState = environment.setup.state }
+        if isVisible || setupState == .awaitingApproval || serviceFailure != nil { setupState = environment.setup.state }
         if let service {
-            let question = nextQuestion()
             do {
-                let reply = try await askForStatus(service)
-                serviceFailure = nil
-                environment.monitor?.stop()
-                if case .status(let report, let request) = reply {
+                // A stop that got lost is repeated until the service has answered it.
+                if isStopUnanswered { try await askToStop(service, quitting: false) }
+                let question = nextQuestion()
+                switch try await askForStatus(service) {
+                case .status(let report, let request):
+                    serviceFailure = nil
+                    environment.monitor?.stop()
                     accept(report, question: question)
                     if let request { await answer(request, service: service) }
+                    return
+                case .rejected(let rejection): lostContact(.refused(rejection))
+                default: lostContact(.invalidReply)
                 }
-                return
             } catch {
                 lostContact(error)
             }
+        } else {
+            // Nothing runs that could answer, or that could take over the fans.
+            serviceFailure = nil
+            isStopUnanswered = false
         }
         readDirectly()
     }
@@ -171,17 +185,33 @@ final class AppModel: ObservableObject {
 
     private func askForStatus(_ service: any ServiceClient) async throws(ServiceConnectionFailure) -> ServiceReply {
         guard let current = session else { return try await service.send(.status) }
-        session?.renewals += 1
-        let reply = try await service.send(.renew(session: current.id, sequence: current.renewals + 1))
+        var reply = try await renew(current, service)
+        if reply == .rejected(.superseded) {
+            // The Mac woke up since the last report. Having read the new one proves that this app works
+            // now, and not only that it once did.
+            let question = nextQuestion()
+            let status = try await service.send(.status)
+            guard case .status(let report, _) = status else { return status }
+            accept(report, question: question)
+            guard let current = session else { return status }
+            reply = try await renew(current, service)
+        }
         guard case .rejected(let rejection) = reply else { return reply }
         switch rejection {
-        case .staleSequence, .busy:
+        case .superseded, .staleSequence, .busy:
             break
         default:
             // The service ended the session. Its report says why.
             if session?.id == current.id { session = nil }
         }
         return try await service.send(.status)
+    }
+
+    private func renew(
+        _ current: Session, _ service: any ServiceClient
+    ) async throws(ServiceConnectionFailure) -> ServiceReply {
+        session?.renewals += 1
+        return try await service.send(.renew(session: current.id, sequence: current.renewals + 1, epoch: report.epoch))
     }
 
     /// A failed request also ends the connection, and with it the session on the other side.
@@ -222,7 +252,8 @@ final class AppModel: ObservableObject {
         guard question > lastAnswer else { return }
         lastAnswer = question
         self.report = report
-        if report.source != .directReadOnly {
+        // A service that has fallen silent does not know, and that is no reason to forget.
+        if report.source != .directReadOnly, report.authority != .unknown {
             mayStillHoldFans = [.windlet, .returning, .unconfirmed].contains(report.authority)
         }
         if report.session == nil { session = nil }
@@ -232,35 +263,24 @@ final class AppModel: ObservableObject {
     // MARK: - Starting
 
     func startAdaptive(isSupervised: Bool = false) async {
-        guard !isStarting, let service else { return }
+        guard !isStarting, !isLeaving, !isStopUnanswered, let service else { return }
         notice = nil
-        await begin(settings.policy, timeLimit: settings.timeLimit, origin: .app, isSupervised: isSupervised, service)
-    }
-
-    @discardableResult
-    private func begin(
-        _ policy: AdaptivePolicy,
-        timeLimit: Double?,
-        origin: Session.Origin,
-        isSupervised: Bool,
-        _ service: any ServiceClient
-    ) async -> Bool {
         isStarting = true
         defer { isStarting = false }
         let returnsBefore = returns
         let question = nextQuestion()
+        let policy = settings.policy
+        // The report on screen is what the person decided on.
+        let request = BeginSession(
+            policy: policy, timeLimit: settings.timeLimit, isSupervised: isSupervised, epoch: report.epoch
+        )
         do {
-            let request = BeginSession(policy: policy, timeLimit: timeLimit, isSupervised: isSupervised)
             switch try await service.send(.begin(request)) {
             case .began(let grant, let report):
-                guard returns == returnsBefore else {
-                    // Someone chose System while this was on its way.
-                    _ = try await service.send(.release(quitting: false))
-                    return false
-                }
-                session = Session(id: grant.id, origin: origin, policy: policy)
+                // If someone chose System while this was on its way, the session is already over.
+                guard returns == returnsBefore else { return }
+                session = Session(id: grant.id, origin: .app, policy: policy)
                 accept(report, question: question)
-                return true
             case .rejected(let rejection):
                 notice = rejection.summary
             default:
@@ -270,30 +290,38 @@ final class AppModel: ObservableObject {
             lostContact(error)
             notice = error.summary
         }
-        return false
     }
 
     /// The service passes on requests only from the command line of the same signed-in user. That
     /// person already said what they want, so the app does not ask again. It shows where the
     /// session came from.
+    ///
+    /// The app only says yes or no. Whether the request still counts, and what comes of it, is up to
+    /// the service, which knows of every stop in between.
     private func answer(_ request: AdaptiveRequest, service: any ServiceClient) async {
         guard request.id != lastAnsweredRequest else { return }
         lastAnsweredRequest = request.id
-        var isAccepted = false
-        if let current = session {
-            let limit = request.timeLimit.map(TimeLimitChange.set) ?? .remove
-            let command = ServiceCommand.update(session: current.id, policy: request.policy, timeLimit: limit)
-            if case .status(let report, _)? = try? await service.send(command) {
+        let isAccepted = !isLeaving && !isStopUnanswered
+        let returnsBefore = returns
+        let question = nextQuestion()
+        do {
+            let reply = try await service.send(.answerRequest(id: request.id, isAccepted: isAccepted))
+            guard isAccepted, returns == returnsBefore else { return }
+            switch reply {
+            case .began(let grant, let report):
+                session = Session(id: grant.id, origin: .commandLine, policy: request.policy)
+                accept(report, question: question)
+            case .status(let report, _):
+                // It changed the session that was already there.
                 session?.policy = request.policy
-                accept(report, question: nextQuestion())
-                isAccepted = true
+                accept(report, question: question)
+            default:
+                // The command line hears from the service why nothing came of it.
+                break
             }
-        } else {
-            isAccepted = await begin(
-                request.policy, timeLimit: request.timeLimit, origin: .commandLine, isSupervised: false, service
-            )
+        } catch {
+            lostContact(error)
         }
-        _ = try? await service.send(.answerRequest(id: request.id, isAccepted: isAccepted))
     }
 
     // MARK: - Returning to System
@@ -311,42 +339,71 @@ final class AppModel: ObservableObject {
         session = nil
         // Whatever the setup looks like: if there is a service, it gets the request.
         guard let service = environment.service else { return }
-        let question = nextQuestion()
         do {
-            switch try await service.send(.release(quitting: quitting)) {
-            case .status(let report, _): accept(report, question: question)
-            case .rejected(let rejection): notice = rejection.summary
-            default: notice = ServiceConnectionFailure.invalidReply.summary
-            }
+            try await askToStop(service, quitting: quitting)
         } catch {
             serviceFailure = error
-            notice = "\(error.summary) Without contact to this app it returns the fans within ten seconds."
         }
     }
 
-    /// Ends any session and waits until the fans themselves say that macOS has them.
-    private func releaseAndConfirm(quitting: Bool) async -> Bool {
-        guard canReturn else { return true }
-        await release(quitting: quitting)
-        for _ in 0..<80 {
-            switch report.authority {
-            case .macOS: return true
-            case .otherController: return serviceFailure == nil
-            case .unconfirmed: return false
-            case .windlet, .returning, .unknown: break
+    /// Only the answer of the service makes a stop final. Anything else leaves it open.
+    private func askToStop(_ service: any ServiceClient, quitting: Bool) async throws(ServiceConnectionFailure) {
+        let question = nextQuestion()
+        do throws(ServiceConnectionFailure) {
+            switch try await service.send(.release(quitting: quitting)) {
+            case .status(let report, _):
+                serviceFailure = nil
+                accept(report, question: question)
+            case .rejected(.notActiveUser):
+                // An answer, too: the session belongs to someone else, and so does the end of it.
+                notice = Rejection.notActiveUser.summary
+            case .rejected(let rejection):
+                throw .refused(rejection)
+            default:
+                throw .invalidReply
             }
-            await environment.pause(.milliseconds(250))
+            isStopUnanswered = false
+        } catch {
+            isStopUnanswered = true
+            throw error
+        }
+    }
+
+    /// Ends any session and waits until the service says that this is done and the fans are back. If
+    /// no service can be running, the fans have the last word.
+    private func releaseAndConfirm(quitting: Bool) async -> Bool {
+        await release(quitting: quitting)
+        let deadline = environment.now() + 20
+        /// When the first of an unbroken row of readings found both fans in automatic mode.
+        var automaticSince: Double?
+        while true {
+            if service == nil {
+                if report.source == .directReadOnly, report.authority == .macOS, let age = report.ageInSeconds {
+                    let takenAt = environment.now() - age
+                    if let automaticSince, takenAt - automaticSince >= 0.5 { return true }
+                    automaticSince = automaticSince ?? takenAt
+                } else {
+                    automaticSince = nil
+                }
+            } else if !isStopUnanswered, serviceFailure == nil {
+                switch report.authority {
+                case .macOS, .otherController: if report.session == nil { return true }
+                case .unconfirmed: return false
+                case .windlet, .returning, .unknown: break
+                }
+            }
+            guard environment.now() < deadline else { return false }
+            await environment.pause(.milliseconds(500))
             await refresh()
         }
-        return false
     }
 
-    /// False if it is not confirmed that macOS has the fans.
+    /// False if it is not confirmed that macOS has the fans and keeps them.
     func prepareToQuit() async -> Bool {
-        if let pendingCommit {
-            pendingCommit.cancel()
-            saveSettings()
-        }
+        savePendingSettings()
+        guard canReturn else { return true }
+        isLeaving = true
+        defer { isLeaving = false }
         return await releaseAndConfirm(quitting: true)
     }
 
@@ -406,6 +463,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Does not wait for the pause any longer.
+    func savePendingSettings() {
+        guard let pendingCommit else { return }
+        pendingCommit.cancel()
+        self.pendingCommit = nil
+        saveSettings()
+    }
+
     private func saveSettings() {
         do { try environment.settings.save(settings) } catch { notice = error.summary }
     }
@@ -427,8 +492,15 @@ final class AppModel: ObservableObject {
     /// Gives the fans back first. The service is the only program that could still do that.
     func removeService() async {
         notice = nil
+        isLeaving = true
+        defer { isLeaving = false }
         guard await releaseAndConfirm(quitting: false) else {
-            notice = "The fan service stays until macOS has the fans back. \(StatusReport.unconfirmedAdvice)"
+            if service != nil, let serviceFailure {
+                notice = "The fan service stays, because it did not say that it is done. \(serviceFailure.summary) "
+                    + "Turn it off under Login Items in System Settings, restart the Mac and remove it then."
+            } else {
+                notice = "The fan service stays until macOS has the fans back. \(StatusReport.unconfirmedAdvice)"
+            }
             return
         }
         do {

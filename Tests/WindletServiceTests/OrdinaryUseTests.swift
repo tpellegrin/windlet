@@ -137,7 +137,7 @@ import Testing
         await service.start()
         await service.tick()
         let app = Peer(role: .app, user: SimulatedMac.user)
-        let reply = await service.handle(ServiceRequest(.begin(BeginSession(policy: .standard))), from: app)
+        let reply = await service.handle(ServiceRequest(.begin(BeginSession(policy: .standard, epoch: nil))), from: app)
         guard case .rejected(.controlUnavailable(let blockers)) = reply else {
             Issue.record("expected a refusal, got \(reply)")
             return

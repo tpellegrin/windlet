@@ -74,6 +74,14 @@ final class Rig {
         await service.tick()
     }
 
+    /// The Mac goes to sleep the way macOS and the fan service do it. The app is asleep as well.
+    func sleep(for seconds: Double) async {
+        await service.prepareForSleep()
+        await runWithoutApp(for: 2)
+        mac.sleep(for: .seconds(seconds))
+        await service.didWake()
+    }
+
     /// Starts Adaptive and waits until Windlet has the fans.
     func takeOver() async {
         mac.setTemperatures(cpu: 97, gpu: 60)
@@ -83,20 +91,26 @@ final class Rig {
         await run(for: 20)
     }
 
-    var macOSHasFans: Bool { mac.modes == [0, 0] }
+    var macOSHasFans: Bool { mac.macOSHasFans }
 }
 
 /// A connection that can be cut, or slowed down one request at a time.
 final class Wire: ServiceClient, @unchecked Sendable {
     let client: LocalServiceClient
     @MainActor var failure: ServiceConnectionFailure?
+    /// What the service says to everything, for example because it speaks another version.
+    @MainActor var refusal: Rejection?
+    /// Runs before the service gets to see a request.
+    @MainActor var beforeHandling: (@MainActor (ServiceCommand) async -> Void)?
     /// Runs after the service has handled a request and before the app gets the answer.
     @MainActor var beforeDelivery: (@MainActor (ServiceCommand) async -> Void)?
 
     init(_ client: LocalServiceClient) { self.client = client }
 
     func send(_ command: ServiceCommand) async throws(ServiceConnectionFailure) -> ServiceReply {
+        await beforeHandling?(command)
         if let failure = await failure { throw failure }
+        if let refusal = await refusal { return .rejected(refusal) }
         let reply = try await client.send(command)
         await beforeDelivery?(command)
         return reply
@@ -156,10 +170,61 @@ final class FakeLoginItem: LoginItem {
     func setEnabled(_ isEnabled: Bool) throws { self.isEnabled = isEnabled }
 }
 
+/// One thing VoiceOver can stop at, with everything it says there.
+struct SpokenElement {
+    let role: String
+    let text: String
+    let hint: String
+
+    var isControl: Bool { ["AXButton", "AXMenuButton", "AXSlider", "AXCheckBox", "AXDisclosureTriangle"].contains(role) }
+
+    @MainActor
+    static func all(in window: NSWindow) -> [SpokenElement] {
+        // SwiftUI describes its views only while an assistive program is interested. Such programs say
+        // so with this attribute.
+        askForDescriptions(true)
+        defer { askForDescriptions(false) }
+        Snapshot.settle()
+        return window.contentView.map(describe) ?? []
+    }
+
+    /// False where macOS does not describe views to anyone, so that there is nothing to check.
+    @MainActor
+    static func isAvailable() -> Bool {
+        all(in: Snapshot.window(Button("Test") {}, dark: false)).contains { $0.role == "AXButton" && $0.text == "Test" }
+    }
+
+    @MainActor
+    private static func askForDescriptions(_ isInterested: Bool) {
+        let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        guard NSApplication.shared.responds(to: selector) else { return }
+        NSApplication.shared.perform(selector, with: NSNumber(value: isInterested), with: "AXEnhancedUserInterface")
+    }
+
+    /// The elements are private classes that answer the usual questions.
+    @MainActor
+    private static func describe(_ object: NSObject) -> [SpokenElement] {
+        func ask(_ question: String) -> Any? {
+            let selector = NSSelectorFromString(question)
+            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+        }
+        func text(_ question: String) -> String? {
+            let answer = ask(question)
+            return (answer as? NSAttributedString)?.string ?? answer as? String
+        }
+        let parts = ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap(text)
+        let element = SpokenElement(
+            role: text("accessibilityRole") ?? "", text: parts.filter { !$0.isEmpty }.joined(separator: ", "),
+            hint: text("accessibilityHelp") ?? ""
+        )
+        return [element] + (ask("accessibilityChildren") as? [NSObject] ?? []).flatMap(describe)
+    }
+}
+
 /// Draws a view in a window that never appears on screen.
 @MainActor
 enum Snapshot {
-    static func render(_ view: some View, dark: Bool) -> NSBitmapImageRep? {
+    static func window(_ view: some View, dark: Bool) -> NSWindow {
         _ = NSApplication.shared
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         // The window is never active, but the picture should look as if it were.
@@ -174,9 +239,19 @@ enum Snapshot {
         host.layoutSubtreeIfNeeded()
         window.setContentSize(host.fittingSize)
         host.layoutSubtreeIfNeeded()
-        // Charts and controls finish their layout in the run loop.
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-        guard let image = NSBitmapImageRep(
+        settle()
+        return window
+    }
+
+    /// Charts and controls finish their layout in the run loop.
+    static func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+
+    static func render(_ view: some View, dark: Bool) -> NSBitmapImageRep? {
+        picture(of: window(view, dark: dark))
+    }
+
+    static func picture(of window: NSWindow) -> NSBitmapImageRep? {
+        guard let host = window.contentView, let image = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width) * 2, pixelsHigh: Int(host.bounds.height) * 2,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0

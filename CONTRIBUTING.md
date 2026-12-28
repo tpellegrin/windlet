@@ -6,13 +6,14 @@ Bug reports, measurements from other Macs, and pull requests are welcome.
 
 You need an Apple silicon Mac with macOS 13 or later and Swift 6, from Xcode or the Command Line Tools. There are no other dependencies.
 
-```sh
-Scripts/check.sh           # everything CI runs
-Scripts/check.sh --quick   # tests only
-Scripts/swift-test.sh --filter FanFaultTests
-swift run windlet simulate --list
-swift run WindletApp --simulate
-```
+| Command | What it does |
+| --- | --- |
+| `Scripts/check.sh` | Everything CI runs. Creates `build/development/Windlet.app` |
+| `Scripts/check.sh --output build/next` | The same, and leaves an app you are using alone |
+| `Scripts/check.sh --quick` | Tests only |
+| `Scripts/swift-test.sh --filter FanFaultTests` | Some of the tests |
+| `swift run windlet simulate --list` | The scenarios of the simulation |
+| `swift run WindletApp --simulate` | The app on a simulated Mac |
 
 Use `Scripts/swift-test.sh` instead of `swift test`. With the Command Line Tools alone, a plain `swift test` does not find the testing macros.
 
@@ -36,6 +37,6 @@ A change to a safety rule needs a test that fails without it. Text in the app, t
 
 Reading is easy to add, controlling is not. A `ModelProfile` needs evidence for what each sensor means, for example how it reacts to CPU and to GPU work, in the same form as in [docs/validation.md](docs/validation.md). Fan control additionally needs the complete operator checklist from that document.
 
-`windlet doctor --json` and `windlet status --json` are a good start for a report. They contain the Mac model, macOS version, readings and the names of running programs that look like fan tools, but no serial number and no user name.
+`windlet doctor --json` and a recording made with `windlet record` are a good start for a report. They contain the Mac model, macOS version, readings and the names of running programs that look like fan tools, but no serial number and no user name.
 
 By contributing you agree that your work is published under the [MIT license](LICENSE).
