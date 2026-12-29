@@ -493,7 +493,7 @@ public struct AdaptiveEngine: Sendable {
             let threshold = isProtective || isEndOfRange
                 ? 1
                 : direction == fan.accepted.direction ? tuning.deadbandRPM : tuning.reversalDeadbandRPM
-            isWorthWriting = isWorthWriting || change >= threshold
+            if !fan.isOwedTarget, change >= threshold { isWorthWriting = true }
             return (FanTarget(fan: fan.descriptor, rpm: rpm), fan.isOwedTarget, change)
         }
         // The fans move together, so one adjustment is heard once and not once per fan. A fan that is

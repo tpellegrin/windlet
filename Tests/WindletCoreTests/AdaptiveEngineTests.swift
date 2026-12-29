@@ -386,6 +386,31 @@ import Testing
         #expect(mac.owed.isEmpty)
     }
 
+    /// While one fan waits, the service looks four times as often. The other fan is not to notice any of
+    /// that: it gets a new target only when it would have got one anyway.
+    @Test(arguments: [0, 1], [78.0, 45])
+    func aWaitingFanIsNoReasonToTouchTheOtherOne(fan: Int, cpu: Double) throws {
+        let mac = EngineHarness()
+        _ = try #require(mac.secondsUntilTakeover(cpu: 76))
+        for _ in 0..<5 { mac.step(cpu: 76) }
+        mac.undelivered = [fan]
+        var changes = 0
+        for _ in 0..<160 {
+            let (before, isWaiting) = (mac.accepted[1 - fan], mac.owed == [fan])
+            let decision = mac.step(0.5, cpu: cpu)
+            let demand = try #require(decision.demand)
+            guard isWaiting, demand > 0, demand < 1, case .setTargets(let targets) = decision.action,
+                  let target = targets.first(where: { $0.fan.id.index == 1 - fan })
+            else { continue }
+            let change = target.rpm - (try #require(before.rpm))
+            let isSameWay = (change > 0) == (before.direction == .rising)
+            #expect(abs(change) >= (isSameWay ? 50 : 300), "\(change) RPM at \(mac.now)")
+            changes += 1
+        }
+        #expect(mac.owed == [fan])
+        #expect(changes > 0)
+    }
+
     /// The control: with both fans in reach, two cold minutes slow them down.
     @Test func twoColdMinutesSlowTheFansDown() throws {
         let mac = EngineHarness()
