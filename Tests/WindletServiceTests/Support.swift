@@ -9,7 +9,31 @@ extension AdaptivePolicy {
     }
 }
 
+/// What settles every request from the command line that was made before it.
+enum SettlingEvent: CaseIterable, Sendable {
+    case stopInTheApp, stopOnTheCommandLine, quit, crashOfTheApp, wake, restartOfTheService, changeOfUser
+}
+
 extension SimulatedSession {
+    /// Takes two seconds at most, so that no request gets too old because of it.
+    func happen(_ event: SettlingEvent) async {
+        switch event {
+        case .stopInTheApp: await send(.release(quitting: false))
+        case .stopOnTheCommandLine:
+            await send(.release(quitting: false), from: Peer(role: .commandLine, user: SimulatedMac.user))
+        case .quit, .crashOfTheApp:
+            if event == .quit { await send(.release(quitting: true)) }
+            await crashApp()
+            await launchApp()
+        case .wake: await sleep(for: .seconds(1))
+        case .restartOfTheService: await restartService()
+        case .changeOfUser:
+            mac.setConditions { $0.activeUser = 502 }
+            await run(for: .seconds(2))
+            mac.setConditions { $0.activeUser = SimulatedMac.user }
+        }
+    }
+
     /// A session that has taken over at `cpu`/`gpu` and proven that both fans respond.
     static func inControl(
         cpu: Double = 80,

@@ -331,28 +331,32 @@ import Testing
         #expect(try #require(mac.commanded)[1 - fan] < hot - 1000, "two minutes at 45 °C")
     }
 
-    /// The fans keep their speed for 20 seconds after the last rise they have really made. Asking for
-    /// the same speed again and again, because one of them did not get it, does not start that anew.
+    /// The fans keep their speed for 20 seconds after the last rise that one of them has really made.
+    /// Asking for the same speed again and again, because the other one did not get it, does not start
+    /// that anew.
     @Test(arguments: [0, 1])
     func aRepeatedTargetIsNotAnotherRise(fan: Int) throws {
         let mac = EngineHarness()
+        let maximum = [5348.0, 5776]
         _ = try #require(mac.secondsUntilTakeover(cpu: 76))
-        while try #require(mac.commanded) != [5348, 5776] { mac.step(cpu: 80) }
-        let lastRise = try #require(mac.accepted[1 - fan].raisedAt)
-        #expect(lastRise == mac.now)
+        for _ in 0..<60 where try #require(mac.commanded)[1 - fan] < 0.8 * maximum[1 - fan] { mac.step(cpu: 80) }
+        // From here on only one fan goes along to the end.
         mac.undelivered = [fan]
-        mac.power = .battery
-        mac.policy = try AdaptivePolicy(targetCelsius: 70, runsOnBattery: true)
+        for _ in 0..<60 where try #require(mac.commanded)[1 - fan] < maximum[1 - fan] { mac.step(cpu: 80) }
+        let lastRise = try #require(mac.accepted[1 - fan].raisedAt)
+        try #require(lastRise == mac.now)
+        try #require(mac.owed == [fan])
+
+        var repetitions = 0
         for seconds in stride(from: 2, through: 40, by: 2) {
-            // Hot again and again, so that the maximum is what every fan should have.
             let decision = mac.step(cpu: seconds < 14 ? 80 : 45)
             let demand = try #require(decision.demand)
-            if seconds < 20 {
-                #expect(demand == 1, "\(seconds) s after the rise")
-            } else {
-                #expect(demand < 1, "\(seconds) s after the rise")
-            }
+            #expect((demand == 1) == (seconds < 20), "\(demand), \(seconds) s after the rise")
+            guard demand == 1, case .setTargets(let targets) = decision.action else { continue }
+            #expect(targets == [FanTarget(fan: fan == 0 ? .first : .second, rpm: maximum[fan])])
+            repetitions += 1
         }
+        #expect(repetitions == 9, "in every step as long as the maximum is right")
         #expect(mac.accepted[1 - fan].raisedAt == lastRise)
     }
 

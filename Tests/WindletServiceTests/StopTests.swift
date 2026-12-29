@@ -176,37 +176,14 @@ import Testing
 
     // MARK: - Requests that were on their way
 
-    /// What settles every request made before it.
-    enum Event: CaseIterable {
-        case stopInTheApp, stopOnTheCommandLine, quit, crashOfTheApp, wake, restartOfTheService, changeOfUser
-    }
-
-    /// Takes a few seconds at most, so that no request is too old because of it.
-    private func happen(_ event: Event) async {
-        switch event {
-        case .stopInTheApp: await perform(.fromTheApp)
-        case .stopOnTheCommandLine: await perform(.fromTheCommandLine)
-        case .quit, .crashOfTheApp:
-            if event == .quit { await perform(.byQuitting) }
-            await session.crashApp()
-            await session.launchApp()
-        case .wake: await session.sleep(for: .seconds(2))
-        case .restartOfTheService: await session.restartService()
-        case .changeOfUser:
-            session.mac.setConditions { $0.activeUser = 502 }
-            await session.run(for: .seconds(2))
-            session.mac.setConditions { $0.activeUser = SimulatedMac.user }
-        }
-    }
-
     /// Someone types `windlet adaptive`, then something else happens. Whether the service got the request
     /// before or after that must make no difference: it was made before.
-    @Test(arguments: Event.allCases, [true, false])
-    func aRequestFromBeforeDoesNotCount(event: Event, isDeliveredInTime: Bool) async throws {
+    @Test(arguments: SettlingEvent.allCases, [true, false])
+    func aRequestFromBeforeDoesNotCount(event: SettlingEvent, isDeliveredInTime: Bool) async throws {
         await startHot()
         let request = session.mac.request(.target(66))
         if isDeliveredInTime { #expect(await deliver(request) == .requestQueued(id: request.id)) }
-        await happen(event)
+        await session.happen(event)
         if !isDeliveredInTime {
             #expect(await deliver(request) == .rejected(.superseded))
             #expect(await deliver(request) == .rejected(.superseded), "trying again does not help")
@@ -233,6 +210,39 @@ import Testing
         #expect(await session.report.session?.configuredTarget == 84)
         #expect(await session.report.session?.secondsRemaining == nil)
         #expect(await session.run(for: .seconds(30)) { $0.authority == .windlet }, "the new one works as usual")
+    }
+
+    /// Nobody asks for System here. But whoever starts a session in the app has the newer wish.
+    @Test(arguments: [true, false])
+    func aRequestFromBeforeASessionDoesNotChangeIt(isDeliveredInTime: Bool) async throws {
+        await session.start()
+        let request = session.mac.request(.target(60))
+        if isDeliveredInTime { #expect(await deliver(request) == .requestQueued(id: request.id)) }
+        let grant = try await session.begin(.target(84))
+        if !isDeliveredInTime { #expect(await deliver(request) == .rejected(.superseded)) }
+        #expect(await pending() == nil)
+        #expect(await accept(request) == .rejected(.requestClosed))
+        #expect(await session.service.session?.id == grant.id)
+        #expect(await session.report.session?.configuredTarget == 84)
+    }
+
+    /// The request was made to change a session. That one runs out by itself, and the request must not
+    /// begin another in its place.
+    @Test(arguments: [true, false])
+    func aRequestEndsWithTheSessionItWasMadeIn(isDeliveredInTime: Bool) async throws {
+        await session.start()
+        try await session.begin(.target(84), timeLimit: 60)
+        await session.run(for: .seconds(56))
+        let request = session.mac.request(.target(60))
+        if isDeliveredInTime { #expect(await deliver(request) == .requestQueued(id: request.id)) }
+        await session.run(for: .seconds(5))
+        #expect(await session.report.session == nil, "the time is up")
+        if !isDeliveredInTime { #expect(await deliver(request) == .rejected(.superseded)) }
+        #expect(await pending() == nil)
+        #expect(await accept(request) == .rejected(.requestClosed))
+        session.mac.setTemperatures(cpu: 97, gpu: 60)
+        await expectNothingStarts()
+        try await expectANewRequestWorks()
     }
 
     /// Two commands, and the second one is faster. If the first still counted, the older wish would win.

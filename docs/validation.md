@@ -96,9 +96,12 @@ The tests also require, in longer runs:
 - 90 minutes of inference: one takeover, the hottest sensor within 4 °C of the target once settled, fewer than 150 speed changes per hour.
 - A mixed workday of three hours: at most three takeovers, fans with macOS for more than half of the time.
 - Two hours around the starting temperature: at most five takeovers. Three idle hours: no write at all.
-- Random work with random faults: every promise in [safety.md](safety.md) holds after every control cycle. `WINDLET_SEEDS=300 Scripts/swift-test.sh --filter Fuzz` runs a longer version.
+- Random work with random faults: every promise in [safety.md](safety.md) holds after every control cycle.
+- Several failures at once, also at random: a fan that misses its targets while the Mac gets hot, a return that fails and looks as if it had worked, another app that takes the fans, a service that dies in between, and commands that arrive too late. These checks go by what was written to the simulated fans, not by what the service says about it.
 
-**Would the tests notice a mistake?** In a copy of the code, 54 mistakes were made on purpose, one at a time: a return that counts after one look, a start that survives a stop, a time limit that is not checked before a write, a fan mode read wrongly, and so on. The tests missed 2 of the first 49. Both gaps now have a test, and each of the 54 makes at least one test fail. This says something about the tests. It says nothing about a real fan.
+`WINDLET_SEEDS=300 Scripts/swift-test.sh --filter Fuzz` runs longer versions of the last two.
+
+**Would the tests notice a mistake?** In a copy of the code, 54 mistakes were made on purpose, one at a time: a return that counts after one look, a start that survives a stop, a time limit that is not checked before a write, a fan mode read wrongly, and so on. The tests missed 2 of the first 49. Both gaps now have a test, and each of the 54 makes at least one test fail. Later, 33 more followed, in the rules for missed targets, unclear returns and late commands. The tests missed 2 of them. One showed a gap, which now has a test. The other removes a check that a second one repeats, and without both of them the tests do fail. The random tests alone notice 20 of the 33. This says something about the tests. It says nothing about a real fan.
 
 ## What you can do now
 
@@ -115,7 +118,7 @@ build/final/Windlet.app/Contents/Helpers/windlet doctor
 | Look at | Expected | Result |
 | --- | --- | --- |
 | The end of `check.sh` | "All checks passed." | pending |
-| The end of the longer random test | "Test run with 1 test … passed" | pending |
+| The end of the longer random test | "Test run with 2 tests … passed" | pending |
 | `doctor`, line **Build** | The revision you want to measure. `+changes` means that it contains uncommitted work | pending |
 | `doctor`, line **Mac** | MacBookPro18,2 with 26B123. For anything else see [Another Mac or macOS build](#another-mac-or-macos-build) | pending |
 | `doctor`, line **Sensors** | "14 of 14 sensors", changing as expected. If only the GPU sensors are missing, the GPU may be switched off at that moment; run it again | pending |
