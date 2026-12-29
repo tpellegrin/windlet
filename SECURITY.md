@@ -6,7 +6,7 @@ Windlet's fan service runs as root. Reports about it are taken seriously, howeve
 
 Please do not open a public issue for a security problem. Use **Report a vulnerability** on the Security tab of this repository. If that button is missing, open an issue that only asks for a private contact, without details.
 
-Helpful: the version (`windlet --version`), the kind of build (`windlet doctor`), the macOS version, and the steps to reproduce.
+Helpful: the version, revision and kind of build (`windlet doctor`), the macOS version, and the steps to reproduce.
 
 ## What counts
 
@@ -14,7 +14,8 @@ Helpful: the version (`windlet --version`), the kind of build (`windlet doctor`)
 - The service runs a program, writes a file or changes a value other than a fan's mode and target
 - Fan control in a development build, on a combination that has not been validated, or for a user who is not at the screen
 - Fans that stay under Windlet's control although [docs/safety.md](docs/safety.md) says they are returned
-- "macOS controls the fans" when that is not true
+- "macOS controls the fans" or a confirmed return when that is not true
+- A session that starts or goes on although someone chose System after asking for it
 
 The threat model, including what is out of scope, is in [docs/safety.md](docs/safety.md).
 

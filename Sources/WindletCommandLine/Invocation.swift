@@ -11,6 +11,8 @@ enum Invocation: Equatable {
     case simulate(scenario: String, seed: UInt64, json: Bool)
     case adaptive(AdaptivePolicy, timeLimit: Double?)
     case system
+    case record(label: String?, seconds: Double?)
+    case summary(files: [String])
 
     struct UsageError: Error, Equatable {
         let message: String
@@ -42,6 +44,13 @@ enum Invocation: Equatable {
             self = try Self.simulate(&arguments)
         case "adaptive":
             self = try Self.adaptive(&arguments)
+        case "record":
+            self = .record(label: try arguments.takeValue("--label"), seconds: try arguments.takeTimeLimit())
+        case "summary":
+            var files: [String] = []
+            while let file = arguments.next() { files.append(file) }
+            guard !files.isEmpty else { throw UsageError("“windlet summary” needs the name of a recording.") }
+            self = .summary(files: files)
         default:
             throw UsageError("There is no command “\(command)”.")
         }
@@ -73,13 +82,7 @@ enum Invocation: Equatable {
             guard let number = Double(text) else { throw UsageError("--target needs a temperature in °C.") }
             target = number
         }
-        var limit: Double?
-        if let text = try arguments.takeValue("--for") {
-            guard let seconds = seconds(from: text), (60...86_400).contains(seconds) else {
-                throw UsageError("--for needs a time between 1m and 24h, for example 90m or 1h30m.")
-            }
-            limit = seconds
-        }
+        let limit = try arguments.takeTimeLimit()
         do {
             let policy = try AdaptivePolicy(
                 targetCelsius: target, style: isQuiet ? .quiet : .balanced, runsOnBattery: runsOnBattery
@@ -126,6 +129,14 @@ private struct Arguments {
         guard let index = remaining.firstIndex(of: name) else { return false }
         remaining.remove(at: index)
         return true
+    }
+
+    mutating func takeTimeLimit() throws(Invocation.UsageError) -> Double? {
+        guard let text = try takeValue("--for") else { return nil }
+        guard let seconds = Invocation.seconds(from: text), (60...86_400).contains(seconds) else {
+            throw Invocation.UsageError("--for needs a time between 1m and 24h, for example 90m or 1h30m.")
+        }
+        return seconds
     }
 
     /// Accepts `--name value` and `--name=value`.

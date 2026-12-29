@@ -101,7 +101,8 @@ struct FileOwnershipRecords: OwnershipRecords {
         let count = Darwin.read(descriptor, &buffer, buffer.count)
         guard count > 0, let record = try? JSONDecoder().decode(OwnershipRecord.self, from: Data(buffer.prefix(count))),
               record.version == 1, !record.fans.isEmpty, Set(record.fans).count == record.fans.count,
-              record.fans.allSatisfy({ (0...9).contains($0.index) })
+              record.fans.allSatisfy({ (0...9).contains($0.index) }),
+              Set(record.returned ?? []).isSubset(of: record.fans)
         else { return nil }
         return record
     }

@@ -100,7 +100,8 @@ public enum Adjustment: String, Hashable, Codable, Sendable {
     case rising, falling, steady
 }
 
-/// Why the engine decided what it decided.
+/// Why the engine decided what it decided. While Windlet has the fans, these are intentions. What has
+/// come of them is in `FanVerdict`.
 public enum DecisionReason: Hashable, Sendable {
     // macOS has the fans.
     case belowTarget(startsAt: Double)
@@ -109,7 +110,7 @@ public enum DecisionReason: Hashable, Sendable {
     case onBattery
     case criticalPressure
     case otherController
-    case uncertainFanMode
+    case uncertainFanMode(FanID, UInt64)
     case incompleteTelemetry(TelemetryProblem)
 
     // Windlet has the fans.
@@ -158,8 +159,8 @@ public enum DecisionReason: Hashable, Sendable {
             "Thermal pressure is critical. Adaptive waits until it eases."
         case .otherController:
             "Windlet does not compete with other fan control apps."
-        case .uncertainFanMode:
-            "A fan reports a mode Windlet does not recognize."
+        case .uncertainFanMode(let id, let value):
+            "\(id) reports mode \(value), which Windlet does not know."
         case .incompleteTelemetry(let problem):
             "\(problem.summary) Adaptive waits."
         case .takingOver:
@@ -171,11 +172,11 @@ public enum DecisionReason: Hashable, Sendable {
         case .regulating(.steady):
             "Keeping the fan speed as it is."
         case .atMaximum:
-            "The fans are at the most this mode allows. The target is a preference, not a guarantee."
+            "Asking for the most this mode allows. The target is a preference, not a guarantee."
         case .coolingDown(let remaining):
             "Cool again. macOS gets the fans back in \(remaining.shortText)."
         case .maximumCooling(let trigger):
-            "Maximum cooling because \(trigger.summary)."
+            "Maximum cooling was requested because \(trigger.summary)."
         case .recheckingTelemetry(let problem):
             "\(problem.summary) Holding the fans while checking again."
         case .recheckingFan(let id, let fault):

@@ -93,7 +93,7 @@ public struct Scenario: Sendable {
             await session.restartService()
             await session.run(for: .seconds(10))
         },
-        Scenario(name: "sleep", summary: "The lid closes for an hour in the middle of a session") { session in
+        Scenario(name: "sleep", summary: "The Mac sleeps for an hour in the middle of a session") { session in
             try await session.reachControl(cpu: 80, gpu: 60)
             await session.sleep(for: .seconds(3600))
             session.mac.setTemperatures(cpu: 45, gpu: 42)
@@ -141,7 +141,9 @@ public struct SimulationRecord: Codable, Sendable {
         public var reason: StatusReport.Message
         public var hottest: GroupReading?
         public var fanRPM: [Double]
-        public var commandedRPM: [Double]
+        /// The last target each fan has accepted from Windlet, in the order of `fanRPM`, and nil for one
+        /// that has not accepted any yet. Empty while Windlet does not have the fans.
+        public var commandedRPM: [Double?]
         /// How many of `events` had happened by then.
         public var eventCount: Int
     }
@@ -167,20 +169,21 @@ public struct SimulationRecord: Codable, Sendable {
         summary = scenario.summary
         self.seed = seed
         samples = await session.timeline.map { moment in
-            Sample(
+            let commanded = moment.report.fans.map(\.commandedRPM)
+            return Sample(
                 seconds: moment.at.inSeconds,
                 phase: moment.report.phase,
                 authority: moment.report.authority,
                 reason: moment.report.message,
                 hottest: moment.report.hottest,
                 fanRPM: moment.report.fans.map(\.actualRPM),
-                commandedRPM: moment.report.fans.compactMap(\.commandedRPM),
+                commandedRPM: moment.report.authority == .windlet ? commanded : [],
                 eventCount: moment.eventCount
             )
         }
         events = await session.events.map { Event(seconds: $0.at.inSeconds, text: $0.event.summary) }
         metrics = await SimulationMetrics(session)
         final = await session.report
-        macOSHasFans = session.mac.modes.allSatisfy { $0 == 0 }
+        macOSHasFans = session.mac.macOSHasFans
     }
 }

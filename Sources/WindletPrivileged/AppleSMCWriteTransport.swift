@@ -30,8 +30,27 @@ extension LaunchDecision.Facts {
     }
 }
 
+/// The way to the fans that survives a connection failing, or not being available right at the start.
+///
+/// Every new connection needs a new authorization. Trying again can therefore never reach further
+/// than the first attempt was allowed to.
+struct ReopeningWriteTransport: SMCWriteTransport {
+    private let connection = ReopeningConnection<AppleSMCWriteTransport> { () throws(HardwareFailure) in
+        guard let authorization = ControlAuthorization.obtain() else { throw .transport(kIOReturnNotPermitted) }
+        return try AppleSMCWriteTransport(authorization: authorization)
+    }
+
+    func checkAccess() throws(HardwareFailure) {
+        try connection.use { (_) throws(HardwareFailure) in }
+    }
+
+    func submit(_ request: SMCWriteRequest) throws(HardwareFailure) -> [UInt8] {
+        try connection.use { (transport) throws(HardwareFailure) in try transport.submit(request) }
+    }
+}
+
 /// The only code in Windlet that can change real hardware. Linked into windletd and nothing else.
-final class AppleSMCWriteTransport: SMCWriteTransport {
+final class AppleSMCWriteTransport: Sendable {
     private let connection: io_connect_t
 
     init(authorization: ControlAuthorization) throws(HardwareFailure) {

@@ -12,7 +12,7 @@ import os
     @Test func quittingReturnsTheFans() async throws {
         let session = try await SimulatedSession.inControl()
         await session.send(.release(quitting: true))
-        #expect(session.mac.modes == [0, 0], "written before the reply is sent")
+        #expect(session.mac.macOSHasFans, "written before the reply is sent")
         #expect(await session.report.authority == .returning, "but not claimed before it is confirmed")
         #expect(try #require(await session.secondsUntilSystem()) <= 1)
         #expect(await session.releaseReasons == [.ownerQuit])
@@ -21,7 +21,7 @@ import os
     @Test func aCrashedAppLosesTheFansAtOnce() async throws {
         let session = try await SimulatedSession.inControl()
         await session.crashApp()
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(try #require(await session.secondsUntilSystem()) <= 1)
         #expect(await session.releaseReasons == [.ownerDisconnected])
     }
@@ -63,9 +63,10 @@ import os
         let session = SimulatedSession()
         await session.start()
         let grant = try await session.begin(.target(70))
+        let renewal = ServiceCommand.renew(session: grant.id, sequence: 1, epoch: await session.epoch)
         // No tick notices the end of the lease before the renewal arrives.
         session.mac.advance(by: .seconds(10.5))
-        #expect(await session.send(.renew(session: grant.id, sequence: 1)) == .rejected(.unknownSession))
+        #expect(await session.send(renewal) == .rejected(.unknownSession))
         #expect(await session.report.session == nil)
     }
 
@@ -82,7 +83,7 @@ import os
         #expect(session.mac.onlyReturnedFans(after: 1))
         #expect(await session.releaseReasons == [reason])
         #expect(await session.secondsUntilSystem() != nil)
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     @Test func aTimeLimitEndsTheSession() async throws {
@@ -107,7 +108,7 @@ import os
         #expect(await session.releaseReasons == [.userSwitched])
 
         // The person now at the screen can start their own session; the first one cannot.
-        let request = ServiceCommand.begin(BeginSession(policy: .target(70)))
+        let request = ServiceCommand.begin(BeginSession(policy: .target(70), epoch: await session.epoch))
         #expect(await session.send(request) == .rejected(.notActiveUser))
         let other = Peer(role: .app, user: 502)
         guard case .began = await session.send(request, from: other) else {
@@ -137,7 +138,7 @@ import os
         let session = try await SimulatedSession.inControl()
         await session.sleep(for: .seconds(8 * 3600))
         #expect(await session.releaseReasons == [.systemSleep])
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(await session.report.session != nil, "the session stays armed across sleep")
 
         let writes = session.mac.writes.count
@@ -164,7 +165,7 @@ import os
         let writes = session.mac.writes.count
         session.mac.sleep(for: .seconds(3600))
         await session.service.tick()
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(session.mac.onlyReturnedFans(after: writes))
     }
 
@@ -174,7 +175,7 @@ import os
         let session = try await SimulatedSession.inControl()
         #expect(session.mac.modes == [1, 1])
         await session.restartService()
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(try #require(await session.secondsUntilSystem()) <= 1)
         #expect(await session.report.session == nil, "a restart never resumes control")
         #expect(await session.report.lastRelease?.reason.code == ReleaseReason.recoveredAfterRestart.code)
@@ -191,12 +192,14 @@ import os
         #expect(session.mac.writes.isEmpty)
     }
 
-    @Test func aRecordWithoutForcedFansIsSimplyCleared() async {
+    @Test func aRecordWithoutForcedFansIsSimplyCleared() async throws {
         // The service died after writing its record and before touching a fan.
         let session = SimulatedSession()
         let fans = [FanID(0), FanID(1)]
         session.mac.setStoredOwnership(.record(OwnershipRecord(bootSession: SimulatedMac.bootSession, fans: fans)))
         await session.start()
+        #expect(session.mac.load() != .none, "one look is no confirmation")
+        #expect(try #require(await session.secondsUntilSystem()) <= 1)
         #expect(session.mac.load() == .none)
         #expect(session.mac.writes.isEmpty)
     }
@@ -229,7 +232,7 @@ import os
         await session.start()
         await session.run(for: .seconds(120))
         #expect(session.mac.load() == .unreadable, "nothing was confirmed, so nothing is forgotten")
-        #expect(await session.report.authority == .unknown)
+        #expect(await session.report.authority == .unconfirmed, "and it stays visible")
         #expect(await session.report.isControlAvailable == false)
 
         session.mac.configure { $0.isUnreachable = false }
@@ -291,7 +294,7 @@ import os
         unblock()
         _ = await blockedTick.value
         #expect(mac.onlyReturnedFans(after: writes))
-        #expect(mac.modes == [0, 0])
+        #expect(mac.macOSHasFans)
     }
 
     /// What the supervisor's exit leads to: a new process that finds the record.

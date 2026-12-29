@@ -64,6 +64,38 @@ import Testing
         try draw(rig, as: "unconfirmed")
     }
 
+    /// Good, partial and recovered readings, and a request to stop that nobody answered.
+    @Test func trouble() async throws {
+        let rig = Rig(.signed)
+        await rig.start()
+        rig.mac.setLoad(cpuWatts: 30, gpuWatts: 30, burstWatts: 5)
+        rig.model.setQuiet(true)
+        rig.model.setTimeLimit(3600)
+        await rig.model.startAdaptive()
+        await rig.run(for: 200)
+        #expect(rig.model.presentation.title == "Adaptive")
+        try draw(rig, as: "quiet-with-time-limit")
+
+        await rig.model.returnToSystem()
+        await rig.run(for: 60)
+        rig.mac.configure { $0.missingSensors = ["Tp01"] }
+        await rig.run(for: 60)
+        #expect(rig.model.report.coverage?.summary == "13 of 14 sensors")
+        try draw(rig, as: "partial")
+        rig.mac.configure { $0.missingSensors = [] }
+        await rig.run(for: 60)
+        #expect(rig.model.presentation.title == "System")
+        try draw(rig, as: "recovered")
+
+        await rig.model.startAdaptive()
+        await rig.run(for: 10)
+        rig.wire.failure = .timedOut
+        await rig.model.returnToSystem()
+        await rig.run(for: 4)
+        #expect(rig.model.presentation.title == "Stop not confirmed")
+        try draw(rig, as: "stop-not-confirmed")
+    }
+
     @Test func monitoring() async throws {
         let rig = Rig(.monitoringOnly)
         rig.mac.setTemperatures(cpu: 58, gpu: 51)

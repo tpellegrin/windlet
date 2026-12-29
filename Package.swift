@@ -37,7 +37,7 @@ let package = Package(
             dependencies: ["WindletCore", "WindletService", "WindletXPC", "WindletClient", "WindletSimulation"]
         ),
 
-        .executableTarget(name: "windlet", dependencies: ["WindletCommandLine"]),
+        .executableTarget(name: "windlet", dependencies: ["WindletCommandLine", "WindletHardware"]),
         .executableTarget(name: "WindletApp", dependencies: ["WindletInterface"]),
         .executableTarget(name: "windletd", dependencies: ["WindletPrivileged"]),
 

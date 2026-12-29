@@ -99,11 +99,18 @@ private final class Interceptor: SMCReadTransport {
         #expect(failed.map(\.sensor.key) == ["Tg0L"])
     }
 
-    @Test func modesOtherThanZeroAndOneAreNotGuessed() throws {
+    /// 0 and 3 were seen on the reference Mac while macOS had the fans: 3 with resting fans, 0 with
+    /// turning ones. 2 used to mean manual control on some Intel Macs, so it is not guessed either.
+    @Test(arguments: [
+        (0, FanMode.automatic), (1, .forced), (3, .system),
+        (2, .unrecognized(2)), (4, .unrecognized(4)), (255, .unrecognized(255)),
+    ] as [(UInt8, FanMode)])
+    func onlyKnownModesAreNamed(value: UInt8, mode: FanMode) throws {
         let transport = Interceptor { key, answer in
-            if key == "F0Md" { answer[48] = 3 }
+            if key == "F0Md" { answer[48] = value }
         }
-        #expect(try reader(transport).mode(of: FanID(0)) == .unrecognized(3))
+        #expect(try reader(transport).mode(of: FanID(0)) == mode)
+        #expect(mode.belongsToMacOS == [0, 3].contains(value))
     }
 
     @Test func writesReachTheSimulatedFansThroughTheRealCodec() throws {
@@ -112,7 +119,7 @@ private final class Interceptor: SMCReadTransport {
         let fan = FanDescriptor(id: FanID(1), limits: FanLimits(minimum: 1499, maximum: 5776)!)
         try writer.takeControl(of: fan.id)
         try writer.setTarget(3000, of: fan)
-        #expect(mac.modes == [0, 1])
+        #expect(mac.modes == [3, 1], "the other fan keeps resting")
         #expect(mac.targets[1] == 3000)
         try writer.returnToAutomatic(fan.id)
         #expect(mac.writes.map(\.kind) == [.takeControl, .target(3000), .returnToAutomatic])
@@ -133,7 +140,21 @@ private final class Interceptor: SMCReadTransport {
     @Test func theClockMovesForward() {
         let clock = SystemMonotonicClock()
         let first = clock.now()
+        // Without a pause both looks can fall into the same tick, which lasts 42 ns.
+        usleep(10)
         #expect(clock.now() > first)
+    }
+
+    /// The service compares the time of a command with its own. That works only if the clock belongs to
+    /// the Mac and not to whoever happens to read it.
+    @Test func theClockIsTheSameForEveryone() {
+        let early = SystemMonotonicClock()
+        usleep(20_000)
+        let late = SystemMonotonicClock()
+        let first = early.now()
+        let second = late.now()
+        let third = early.now()
+        #expect(first <= second && second <= third)
     }
 
     @Test func thermalStatesKeepTheirOrder() {

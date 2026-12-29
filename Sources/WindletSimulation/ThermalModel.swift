@@ -81,9 +81,10 @@ extension SimulatedMac.State {
     }
 
     private mutating func advanceFan(_ index: Int, by seconds: Double) {
-        if fans[index].mode == 0 {
-            // In automatic mode the firmware keeps rewriting the target, as on the real Mac.
+        if fans[index].mode != 1 {
+            // Unless someone forces the fan, the firmware keeps rewriting the target, as on the real Mac.
             fans[index].target = automaticTarget(for: fans[index])
+            fans[index].mode = fans[index].target == 0 ? SimulatedMac.Fan.atRest : 0
         }
         if let stuck = faults.stuckSpeed[index] {
             fans[index].speed = stuck

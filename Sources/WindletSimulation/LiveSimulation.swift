@@ -122,8 +122,6 @@ public final class LiveSimulation: Sendable {
     public func repair() {
         mac.configure { $0 = SimulatedMac.Faults() }
         mac.setConditions { $0.pressure = .nominal }
-        if service.board.report().authority == .otherController {
-            mac.modes.indices.forEach(mac.reclaimFan)
-        }
+        mac.fansTakenElsewhere.forEach(mac.reclaimFan)
     }
 }

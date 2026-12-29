@@ -6,17 +6,18 @@ import SystemConfiguration
 import WindletCore
 
 /// The real clock: monotonic, and it keeps counting while the Mac sleeps.
+///
+/// It counts from the start of the Mac, so all processes agree on it. That is how the service can tell
+/// whether a command was given before or after something else.
 public struct SystemMonotonicClock: MonotonicClock {
-    private let origin = ContinuousClock.now
-
     public init() {}
 
     public func now() -> MonotonicInstant {
-        MonotonicInstant(origin.duration(to: .now))
+        MonotonicInstant(.nanoseconds(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
     }
 }
 
-/// Like `SystemMonotonicClock`, but stands still while the Mac sleeps.
+/// Stands still while the Mac sleeps. Counts from its own creation, so only for use within one process.
 public struct SystemAwakeClock: MonotonicClock {
     private let origin = SuspendingClock.now
 

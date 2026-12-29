@@ -74,7 +74,7 @@ import Testing
             await session.run(for: .seconds(20))
             #expect(await session.report.authority == .unconfirmed)
         } else {
-            #expect(session.mac.modes == [0, 0], "both fans are back within four seconds")
+            #expect(session.mac.macOSHasFans, "both fans are back within four seconds")
         }
 
         // Once the hardware can be read again, the return is confirmed and nothing restarts.

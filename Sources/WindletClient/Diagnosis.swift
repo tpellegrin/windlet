@@ -25,6 +25,7 @@ public struct Diagnosis: Codable, Sendable {
     public struct Evidence: Sendable {
         public var host: HostIdentity
         public var build: BuildProfile
+        public var revision: String?
         public var identity: CodeIdentity?
         public var isLegacyControllerRunning: Bool
         public var possibleFanTools: [String]
@@ -37,6 +38,7 @@ public struct Diagnosis: Codable, Sendable {
         public init(
             host: HostIdentity,
             build: BuildProfile,
+            revision: String? = nil,
             identity: CodeIdentity?,
             isLegacyControllerRunning: Bool,
             possibleFanTools: [String],
@@ -46,6 +48,7 @@ public struct Diagnosis: Codable, Sendable {
         ) {
             self.host = host
             self.build = build
+            self.revision = revision
             self.identity = identity
             self.isLegacyControllerRunning = isLegacyControllerRunning
             self.possibleFanTools = possibleFanTools
@@ -62,21 +65,18 @@ public struct Diagnosis: Codable, Sendable {
 
     /// Reads this Mac twice. Changes nothing.
     public static func examine(connection: XPCServiceClient?) async -> Diagnosis {
-        let monitor = ReadOnlyMonitor.makeService()
-        await monitor.start()
-        await monitor.tick()
-        let first = monitor.board.report()
+        let monitor = ReadOnlyMonitor()
+        let first = await monitor.read()
         try? await Task.sleep(for: .seconds(1))
-        await monitor.tick()
+        let second = await monitor.read()
 
         var service: Result<StatusReport, ServiceConnectionFailure>?
         if let connection {
             do {
-                let reply = try await connection.send(.status)
-                if case .status(let report, _) = reply {
-                    service = .success(report)
-                } else {
-                    service = .failure(.invalidReply)
+                service = switch try await connection.send(.status) {
+                case .status(let report, _): .success(report)
+                case .rejected(let rejection): .failure(.refused(rejection))
+                default: .failure(.invalidReply)
                 }
             } catch {
                 service = .failure(error)
@@ -85,18 +85,19 @@ public struct Diagnosis: Codable, Sendable {
         return Diagnosis(Evidence(
             host: SystemHost.identity(),
             build: .current,
+            revision: BuildRevision.current(),
             identity: .current(),
             isLegacyControllerRunning: SystemHost().isLegacyControllerRunning(),
-            possibleFanTools: SystemHost.possibleFanTools(),
+            possibleFanTools: ReadOnlyMonitor.possibleFanTools(),
             service: service,
             first: first,
-            second: monitor.board.report()
+            second: second
         ))
     }
 
     public init(_ evidence: Evidence) {
         findings = [
-            Finding("Build", .ok, "Windlet \(WindletVersion.current), \(evidence.build.title)"),
+            Self.build(evidence),
             Self.signature(evidence),
             Self.mac(evidence),
             Self.fans(evidence),
@@ -106,6 +107,11 @@ public struct Diagnosis: Codable, Sendable {
             Self.service(evidence),
             Self.control(evidence),
         ]
+    }
+
+    private static func build(_ evidence: Evidence) -> Finding {
+        let revision = evidence.revision.map { ", revision \($0)" } ?? ""
+        return Finding("Build", .ok, "Windlet \(WindletVersion.current), \(evidence.build.title)" + revision)
     }
 
     private static func signature(_ evidence: Evidence) -> Finding {
@@ -138,29 +144,36 @@ public struct Diagnosis: Codable, Sendable {
             return Finding("Sensors", .note, "Not read, because their meaning on this model is unknown")
         }
         let groups = evidence.second.groups
-        guard groups.count == SensorGroup.allCases.count else {
-            return Finding("Sensors", .problem, "CPU and GPU temperatures are not both available")
+        guard let coverage = evidence.second.coverage else {
+            return Finding("Sensors", .problem, "Could not be read. \(evidence.second.message.text)")
         }
         let text = groups.map { "\($0.group.title) \($0.celsius.degreesText)" }.joined(separator: ", ")
-        guard groups != evidence.first.groups else {
-            return Finding("Sensors", .note, text + ". Neither value changed within a second")
+        guard coverage.isComplete, groups.count == SensorGroup.allCases.count else {
+            let rest = text.isEmpty ? "" : " The others read \(text), but the hottest may be missing."
+            let lost = SensorGroup.allCases.filter { group in !groups.contains { $0.group == group } }
+                .map { " " + TelemetryProblem.lostGroup($0).summary }.joined()
+            return Finding("Sensors", .problem, "Only \(coverage.summary) can be read." + rest + lost)
         }
-        return Finding("Sensors", .ok, text + ", changing as expected")
+        guard groups != evidence.first.groups else {
+            return Finding("Sensors", .note, "\(coverage.summary), \(text). Neither value changed within a second")
+        }
+        return Finding("Sensors", .ok, "\(coverage.summary), \(text), changing as expected")
     }
 
     private static func authority(_ evidence: Evidence) -> Finding {
-        let report = evidence.second
-        let level: Level = switch report.authority {
-        case .macOS: .ok
-        case .windlet, .returning, .otherController: .note
-        case .unknown, .unconfirmed: .problem
-        }
-        // This process cannot tell its own service's work from anyone else's.
+        var report = evidence.second
+        // This process cannot tell its own service's work from anyone else's. The service can, or knows
+        // that nobody can.
         if report.authority == .otherController, case .success(let service)? = evidence.service,
-           service.authority == .windlet {
-            return Finding("Fan control", .ok, service.authorityText)
+           [.windlet, .returning, .unconfirmed].contains(service.authority) {
+            report = service
         }
-        return Finding("Fan control", level, report.authorityText)
+        return switch report.authority {
+        case .macOS, .windlet: Finding("Fan control", .ok, report.authorityText)
+        case .returning, .otherController: Finding("Fan control", .note, report.authorityText)
+        case .unknown: Finding("Fan control", .problem, report.authorityText)
+        case .unconfirmed: Finding("Fan control", .problem, "\(report.authorityText) \(report.returnAdvice)")
+        }
     }
 
     private static func otherTools(_ evidence: Evidence) -> Finding {

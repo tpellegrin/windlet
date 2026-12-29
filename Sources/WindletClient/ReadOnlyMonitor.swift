@@ -7,16 +7,30 @@ import WindletXPC
 ///
 /// It is the production control service without a writer, so it reports the same way and has no
 /// means to change anything. No session can start in it.
-public enum ReadOnlyMonitor {
+public actor ReadOnlyMonitor {
+    private var service: ControlService?
+
+    public init() {}
+
+    /// Reads this Mac now. The first call also looks for its fans and sensors.
+    public func read() async -> StatusReport {
+        if let service {
+            await service.tick()
+            return service.board.report()
+        }
+        let service = Self.makeService()
+        self.service = service
+        await service.start()
+        await service.tick()
+        return service.board.report()
+    }
+
+    /// Running programs whose name suggests that they control fans.
+    public static func possibleFanTools() -> [String] { SystemHost.possibleFanTools() }
+
     public static func makeService() -> ControlService {
         let host = SystemHost.identity()
         let clock = SystemMonotonicClock()
-        let reader: any FanHardwareReading
-        do {
-            reader = SMCFanReader(transport: try AppleSMCReadTransport(), model: host.model, clock: clock)
-        } catch {
-            reader = UnavailableFanReader(error)
-        }
         let blockers = Compatibility.blockers(
             for: host,
             build: .current,
@@ -26,10 +40,10 @@ public enum ReadOnlyMonitor {
             configuration: ControlService.Configuration(
                 source: .directReadOnly,
                 host: host,
-                bootSession: "",
+                bootSession: nil,
                 standingBlockers: blockers.isEmpty ? [.serviceNotEnabled] : blockers
             ),
-            reader: reader,
+            reader: SMCFanReader(transport: ReopeningReadTransport(), model: host.model, clock: clock),
             writer: nil,
             host: SystemHost(),
             records: NoOwnershipRecords(),

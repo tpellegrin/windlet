@@ -3,7 +3,8 @@ import Charts
 import SwiftUI
 import WindletCore
 
-/// The last ten minutes: temperature above, fan speeds below, on one time axis.
+/// The last ten minutes: temperature above, fan speeds below, on one time axis. Vertical lines mark
+/// when Windlet took over and when the fans confirmed that macOS has them again.
 ///
 /// Two plots, because degrees and RPM on two scales in one plot would suggest a relation that is
 /// only a matter of scaling.
@@ -21,19 +22,17 @@ struct HistoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             legend {
-                LineKey(color: Palette.temperature, name: "Hottest", value: selected?.hottest.degreesText)
-                if history.points.contains(where: { $0.target != nil }) {
-                    LineKey(color: Self.quiet, isDashed: true, name: "Target", value: selected?.target?.degreesText)
+                LineKey(color: Palette.temperature, name: "Hottest", value: selected.map { $0[.hottest]?.degreesText ?? "–" })
+                if !history.values(.target).isEmpty {
+                    LineKey(color: Self.quiet, isDashed: true, name: "Target", value: selected?[.target]?.degreesText)
                 }
             }
             temperatures
             legend {
-                ForEach(report.fans, id: \.index) { fan in
-                    let speeds = selected?.fans ?? []
+                ForEach(fanNames, id: \.index) { index, name in
                     LineKey(
-                        color: Palette.fan(fan.index),
-                        name: fan.name,
-                        value: speeds.indices.contains(fan.index) ? speeds[fan.index].rpmText : nil
+                        color: Palette.fan(index), name: name,
+                        value: selected.map { $0[.fan(index)]?.rpmText ?? "–" }
                     )
                 }
             }
@@ -49,7 +48,31 @@ struct HistoryView: View {
             .foregroundStyle(.secondary)
             .padding(.trailing, Self.axisWidth)
             .accessibilityHidden(true)
+            legend {
+                ForEach(Self.markedKinds.filter { kind in history.marks.contains { $0.kind == kind } }, id: \.self) { kind in
+                    Label(Self.name(of: kind), systemImage: Self.symbol(of: kind)).foregroundStyle(.secondary)
+                }
+            }
         }
+    }
+
+    /// Every fan with a line in the plot, including one that does not report at the moment.
+    private var fanNames: [(index: Int, name: String)] {
+        var names = Dictionary(report.fans.map { ($0.index, $0.name) }, uniquingKeysWith: { first, _ in first })
+        for case .fan(let index) in history.points.flatMap(\.values.keys) where names[index] == nil {
+            names[index] = FanID(index).description
+        }
+        return names.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+    }
+
+    private static let markedKinds = [StatusReport.Transition.Kind.tookOver, .returned]
+
+    nonisolated static func name(of kind: StatusReport.Transition.Kind) -> String {
+        kind == .tookOver ? "Windlet took over" : "back with macOS"
+    }
+
+    private static func symbol(of kind: StatusReport.Transition.Kind) -> String {
+        kind == .tookOver ? "fanblades.fill" : "arrow.uturn.backward"
     }
 
     private static let axisWidth = 34.0
@@ -65,24 +88,9 @@ struct HistoryView: View {
     private var temperatures: some View {
         let range = Self.temperatureRange(history)
         return Chart {
-            ForEach(history.points) { point in
-                if let target = point.target {
-                    LineMark(
-                        x: .value("Time", point.time - now),
-                        y: .value("Temperature", target),
-                        series: .value("Line", "target \(point.stretch)")
-                    )
-                    .foregroundStyle(Self.quiet)
-                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
-                }
-                LineMark(
-                    x: .value("Time", point.time - now),
-                    y: .value("Temperature", point.hottest),
-                    series: .value("Line", "hottest \(point.stretch)")
-                )
-                .foregroundStyle(Palette.temperature)
-                .lineStyle(Self.line)
-            }
+            changes(withSymbols: true)
+            lines(of: .target, Self.quiet, StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+            lines(of: .hottest, Palette.temperature, Self.line)
             crosshair
         }
         .chartYScale(domain: range)
@@ -95,27 +103,51 @@ struct HistoryView: View {
     private var fans: some View {
         let top = Self.fanTop(report)
         return Chart {
-            ForEach(history.points) { point in
-                ForEach(Array(point.fans.enumerated()), id: \.offset) { index, speed in
-                    LineMark(
-                        x: .value("Time", point.time - now),
-                        y: .value("Speed", speed),
-                        series: .value("Line", "fan \(index) \(point.stretch)")
-                    )
-                    .foregroundStyle(Palette.fan(index))
-                    .lineStyle(Self.line)
-                }
-            }
+            changes(withSymbols: false)
+            ForEach(fanNames, id: \.index) { index, _ in lines(of: .fan(index), Palette.fan(index), Self.line) }
             crosshair
         }
         .chartYScale(domain: 0...top)
         .chartYAxis { Self.axis([0, top / 2, top]) { $0 == 0 ? "0" : "\(Int($0 / 1000))k" } }
         .modifier(SharedAxis(pointer: $pointer, height: 46))
         .accessibilityLabel("Fan speeds, last ten minutes")
-        .accessibilityChartDescriptor(HistoryDescriptor(history: history, now: now, subject: .fans(report.fans.map(\.name), top)))
+        .accessibilityChartDescriptor(HistoryDescriptor(history: history, now: now, subject: .fans(fanNames, top)))
     }
 
     private static let line = StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+
+    /// Draws nothing where a reading is missing.
+    private func lines(of series: History.Series, _ color: Color, _ style: StrokeStyle) -> some ChartContent {
+        ForEach(history.points) { point in
+            if let value = point.values[series] {
+                LineMark(
+                    x: .value("Time", point.time - now),
+                    y: .value("Reading", value.number),
+                    series: .value("Line", String(value.line))
+                )
+                .foregroundStyle(color)
+                .lineStyle(style)
+            }
+        }
+    }
+
+    private func changes(withSymbols: Bool) -> some ChartContent {
+        ForEach(history.marks) { mark in
+            RuleMark(x: .value("Time", mark.time - now))
+                .foregroundStyle(Self.quiet)
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: mark.kind == .tookOver ? [] : [2, 2]))
+                // At the bottom, because the Mac is warm when the fans change hands and the line is higher up.
+                .annotation(position: .overlay, alignment: .bottom) {
+                    if withSymbols {
+                        Image(systemName: Self.symbol(of: mark.kind))
+                            .font(.system(size: 9))
+                            .foregroundStyle(Self.quiet)
+                            .padding(1)
+                            .background(Color(nsColor: .windowBackgroundColor), in: Circle())
+                    }
+                }
+        }
+    }
 
     @ChartContentBuilder private var crosshair: some ChartContent {
         if let selected {
@@ -141,7 +173,7 @@ struct HistoryView: View {
 
     /// Round numbers around everything shown, and never a range so narrow that noise looks dramatic.
     nonisolated static func temperatureRange(_ history: History) -> ClosedRange<Double> {
-        let values = history.points.map(\.hottest) + history.points.compactMap(\.target)
+        let values = history.values(.hottest) + history.values(.target)
         let low = ((values.min() ?? 40) / 10).rounded(.down) * 10
         let high = ((values.max() ?? 80) / 10).rounded(.up) * 10
         return low...max(high, low + 40)
@@ -212,7 +244,7 @@ private struct SharedAxis: ViewModifier {
 struct HistoryDescriptor: AXChartDescriptorRepresentable {
     enum Subject {
         case temperature(ClosedRange<Double>)
-        case fans([String], Double)
+        case fans([(index: Int, name: String)], Double)
     }
 
     let history: History
@@ -226,27 +258,34 @@ struct HistoryDescriptor: AXChartDescriptorRepresentable {
 
         switch subject {
         case .temperature(let range):
-            let points = history.points.map { (x: $0.time - now, y: $0.hottest) }
+            let changes = history.marks.map { "\(HistoryView.name(of: $0.kind)) \(HistoryView.age(now - $0.time))." }
             return AXChartDescriptor(
                 title: "Hottest temperature",
-                summary: Self.summary(points.map(\.y)) { $0.degreesText },
+                summary: ([Self.summary(history.values(.hottest)) { $0.degreesText }] + changes).joined(separator: " "),
                 xAxis: time,
                 yAxis: AXNumericDataAxisDescriptor(title: "Temperature", range: range, gridlinePositions: []) { $0.degreesText },
-                series: [AXDataSeriesDescriptor(name: "Hottest", isContinuous: true, dataPoints: points.map { .init(x: $0.x, y: $0.y) })]
+                series: lines(of: .hottest, name: "Hottest")
             )
-        case .fans(let names, let top):
-            let series = names.enumerated().map { index, name in
-                AXDataSeriesDescriptor(name: name, isContinuous: true, dataPoints: history.points.compactMap { point in
-                    point.fans.indices.contains(index) ? .init(x: point.time - now, y: point.fans[index]) : nil
-                })
-            }
+        case .fans(let fans, let top):
             return AXChartDescriptor(
                 title: "Fan speeds",
-                summary: Self.summary(history.points.flatMap(\.fans)) { $0.rpmText },
+                summary: Self.summary(fans.flatMap { history.values(.fan($0.index)) }) { $0.rpmText },
                 xAxis: time,
                 yAxis: AXNumericDataAxisDescriptor(title: "Speed", range: 0...top, gridlinePositions: []) { $0.rpmText },
-                series: series
+                series: fans.flatMap { lines(of: .fan($0.index), name: $0.name) }
             )
+        }
+    }
+
+    /// One data series per unbroken line, so that a gap is heard as one.
+    private func lines(of series: History.Series, name: String) -> [AXDataSeriesDescriptor] {
+        var lines: [Int: [AXDataPoint]] = [:]
+        for point in history.points {
+            guard let value = point.values[series] else { continue }
+            lines[value.line, default: []].append(AXDataPoint(x: point.time - now, y: value.number))
+        }
+        return lines.sorted { $0.key < $1.key }.map { _, points in
+            AXDataSeriesDescriptor(name: name, isContinuous: true, dataPoints: points)
         }
     }
 

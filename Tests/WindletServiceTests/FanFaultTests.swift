@@ -30,7 +30,7 @@ import Testing
             Issue.record("expected the discarded target to be the reason")
             return
         }
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     /// Scenario: the target reads back correctly but the fan stands still.
@@ -79,7 +79,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.refusesControlOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease != nil && $0.authority == .macOS })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(session.mac.targetWrites().isEmpty, "no target is written until both fans are taken")
         #expect(await session.takeoverCount == 0, "a partial takeover is never reported as one")
         #expect(await session.report.phase == .system)
@@ -90,7 +90,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.ignoresControlOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease?.isConfirmed == true })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
         #expect(session.mac.targetWrites(fan: 1).isEmpty, "a target sent in automatic mode would be overwritten")
         #expect(await session.releaseReasons == [.fan(FanID(1), .modeNotAccepted)])
     }
@@ -99,7 +99,7 @@ import Testing
         let session = try await hotSession()
         session.mac.configure { $0.refusesTargetOf = [1] }
         #expect(await session.run(for: .seconds(60)) { $0.lastRelease?.isConfirmed == true })
-        #expect(session.mac.modes == [0, 0])
+        #expect(session.mac.macOSHasFans)
     }
 
     /// Scenario: one release fails. The other fan must still be returned, and nothing may claim success.
@@ -119,7 +119,7 @@ import Testing
         #expect(await !session.timeline.contains { $0.report.authority == .macOS && $0.at.inSeconds > 30 })
 
         // No new session until this is resolved, and only so many attempts.
-        guard case .rejected(.handoffPending) = await session.send(.begin(BeginSession(policy: .standard))) else {
+        guard case .rejected(.handoffPending) = await session.send(.begin(BeginSession(policy: .standard, epoch: await session.epoch))) else {
             Issue.record("a new session must wait for the confirmed return")
             return
         }
@@ -181,17 +181,21 @@ import Testing
         #expect(await session.report.session == nil)
     }
 
-    @Test func aNewControllerAfterTheReturnIsNotMistakenForAFailure() async throws {
+    /// Once macOS has had both fans for two looks in a row, they are anyone's. See `AmbiguousReturnTests`
+    /// for an app that takes them sooner.
+    @Test func aNewControllerAfterAConfirmedReturnIsLeftAlone() async throws {
         let session = try await SimulatedSession.inControl()
         await session.send(.release(quitting: false))
+        #expect(await session.secondsUntilSystem() != nil)
         let writes = session.mac.writes.count
         session.mac.takeFansElsewhere(rpm: 3000)
         await session.run(for: .seconds(30))
         #expect(session.mac.writes.count == writes)
+        #expect(session.mac.fansTakenElsewhere == [0, 1])
         #expect(await session.report.authority == .otherController)
-        #expect(await session.report.lastRelease?.isConfirmed == false)
-        let events = await session.events.map(\.event)
-        #expect(events.last == .fansTakenAfterReturn, "and nobody reads that macOS had been confirmed")
+        #expect(await session.report.lastRelease?.isConfirmed == true, "that much is certain")
+        #expect(session.mac.load() == .none)
+        #expect(await session.service.isIdle)
     }
 
     @Test func refusesToStartWhileTheOldServiceRuns() async {

@@ -9,7 +9,31 @@ extension AdaptivePolicy {
     }
 }
 
+/// What settles every request from the command line that was made before it.
+enum SettlingEvent: CaseIterable, Sendable {
+    case stopInTheApp, stopOnTheCommandLine, quit, crashOfTheApp, wake, restartOfTheService, changeOfUser
+}
+
 extension SimulatedSession {
+    /// Takes two seconds at most, so that no request gets too old because of it.
+    func happen(_ event: SettlingEvent) async {
+        switch event {
+        case .stopInTheApp: await send(.release(quitting: false))
+        case .stopOnTheCommandLine:
+            await send(.release(quitting: false), from: Peer(role: .commandLine, user: SimulatedMac.user))
+        case .quit, .crashOfTheApp:
+            if event == .quit { await send(.release(quitting: true)) }
+            await crashApp()
+            await launchApp()
+        case .wake: await sleep(for: .seconds(1))
+        case .restartOfTheService: await restartService()
+        case .changeOfUser:
+            mac.setConditions { $0.activeUser = 502 }
+            await run(for: .seconds(2))
+            mac.setConditions { $0.activeUser = SimulatedMac.user }
+        }
+    }
+
     /// A session that has taken over at `cpu`/`gpu` and proven that both fans respond.
     static func inControl(
         cpu: Double = 80,
@@ -25,7 +49,9 @@ extension SimulatedSession {
         try #require(isInControl)
         await session.run(for: .seconds(12))
         try #require(await session.report.authority == .windlet)
-        try #require(await session.report.fans.allSatisfy { $0.check == "verified" })
+        try #require(await session.service.hasVerifiedTakeover)
+        // On the way to a new speed a fan is settling, not verified. Nothing is missing or in doubt.
+        try #require(await session.report.fans.allSatisfy { ["settling", "verified"].contains($0.check) })
         return session
     }
 
@@ -35,6 +61,23 @@ extension SimulatedSession {
         let isDone = await run(for: .seconds(limit)) { $0.authority == .macOS }
         return isDone ? (elapsed - start).inSeconds : nil
     }
+
+    /// Stops right after the next control cycle.
+    func runToNextCycle() async {
+        guard let due = await service.dueAt?.offset else { return }
+        await run(for: due - mac.elapsed)
+    }
+
+    /// What an app reads in its report and has to quote to start or renew a session.
+    var epoch: UInt64? {
+        get async {
+            guard case .status(let report, _) = await send(.status) else { return nil }
+            return report.epoch
+        }
+    }
+
+    /// When this session began on the clock of the simulated Mac. Its writes and looks use that one.
+    var origin: Duration { mac.elapsed - elapsed }
 
     var releaseReasons: [ReleaseReason] {
         events.compactMap { if case .releasing(let reason) = $0.event { reason } else { nil } }
@@ -46,11 +89,25 @@ extension SimulatedSession {
 }
 
 extension SimulatedMac {
+    /// What `windlet adaptive` makes of a command that someone gives now, a moment after whatever happened
+    /// last. At the very same moment the order would be unknown.
+    func request(_ policy: AdaptivePolicy, timeLimit: Double? = nil) -> AdaptiveRequest {
+        advance(by: .milliseconds(1))
+        return AdaptiveRequest(policy: policy, timeLimit: timeLimit, madeAt: clock.now())
+    }
+
     func targetWrites(fan: Int? = nil) -> [Double] {
         writes.compactMap { write in
             guard case .target(let rpm) = write.kind, fan == nil || write.fan == fan else { return nil }
             return rpm
         }
+    }
+
+    /// The last target a fan was sent before `time`, or nil if it has had none since it was taken over.
+    func lastTarget(of fan: Int, at time: Duration) -> Double? {
+        let last = writes.last { $0.fan == fan && $0.at <= time }
+        if case .target(let rpm) = last?.kind { return rpm }
+        return nil
     }
 
     /// Checks that nothing but returning the fans happened after `count` earlier writes.
